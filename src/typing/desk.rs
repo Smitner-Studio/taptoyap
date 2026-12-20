@@ -1,0 +1,365 @@
+//! The real desk: Hyprland or Sway for the focused window, `wl-copy` for the clipboard when this
+//! process cannot serve it, `wtype` for the paste key (Wayland's virtual-keyboard protocol). All are run as
+//! commands with a deadline, so a frozen compositor or clipboard owner cannot hold a yap. They
+//! come from the package's wrapper (`flake.nix`); a missing one is an error naming it.
+
+use super::{Desk, Window, serve};
+use crate::{Error, Result};
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+const DEADLINE: Duration = Duration::from_secs(2);
+/// A new offer waits until nobody has read it for this long (a clipboard history's reads), but no
+/// longer than `OFFER_MAX`: that is the most a paste is held back.
+const OFFER_QUIET: Duration = Duration::from_millis(80);
+const OFFER_MAX: Duration = Duration::from_millis(300);
+pub(super) const TEXT: &str = "text/plain;charset=utf-8";
+/// KeePassXC offers this beside a password so clipboard history skips it.
+pub(super) const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+
+/// The desk of the running session. `reads` counts the reads of the text last offered, while
+/// that offer is ours (see `serve`).
+#[derive(Default)]
+pub struct WaylandDesk {
+    reads: Option<Arc<AtomicU32>>,
+}
+
+struct Ran {
+    ok: bool,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+/// Run `cmd` with `stdin`, within the deadline. `capture` keeps stdout and stderr; without it
+/// both are discarded (`wl-copy` leaves a server holding the pipes open).
+fn run(cmd: &mut Command, stdin: Option<&[u8]>, capture: bool) -> Result<Ran> {
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let pipe = || {
+        if capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        }
+    };
+    let mut child = cmd
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(pipe())
+        .stderr(pipe())
+        .spawn()
+        .map_err(|e| Error::new(format!("{name}: {e}")))?;
+    if let (Some(data), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        let data = data.to_vec();
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&data);
+        });
+    }
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = reader(child.stdout.take().map(|p| Box::new(p) as _));
+    let err = reader(child.stderr.take().map(|p| Box::new(p) as _));
+    let end = Instant::now() + DEADLINE;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::new(format!("{name}: no answer within 2 s")));
+            }
+            Err(e) => return Err(Error::new(format!("{name}: {e}"))),
+        }
+    };
+    Ok(Ran {
+        ok: status.success(),
+        stdout: out.join().unwrap_or_default(),
+        stderr: String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned(),
+    })
+}
+
+/// The focused window from `hyprctl -j activewindow`: `{}` when none.
+fn parse_hyprland(json: &str) -> Option<Window> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let text = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Some(Window {
+        id: Some(text("stableId"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| text("address")),
+        class: text("class"),
+    })
+}
+
+/// A key chord (`mods` as Hyprland names them, `key` a key name) as one Lua expression for
+/// `hyprctl dispatch`: Hyprland checks the focused window and sends the chord in one evaluation,
+/// straight to the window by stable id, so no wtype keymap is involved and a focus change in
+/// between sends nothing (the reply then carries the error instead of `ok`). `None` unless `id`
+/// is a Hyprland stable id (hex), so nothing else ever reaches the Lua; `mods` and `key` are this
+/// file's own literals.
+fn hypr_chord(mods: &str, key: &str, id: &str) -> Option<String> {
+    let hex = !id.is_empty() && id.len() <= 16 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    hex.then(|| {
+        format!(
+            "(function() local w = hl.get_active_window(); \
+             if not w or w.stable_id ~= \"{id}\" then error(\"focus-moved\") end; \
+             return hl.dsp.send_shortcut({{ mods = \"{mods}\", key = \"{key}\", window = \"stableid:{id}\" }}) end)()"
+        )
+    })
+}
+
+/// Send the chord on Hyprland when `window` is a stable id there; `None` means it was not sent
+/// this way (another compositor, or no id) and the caller types it with wtype.
+fn hypr_send(mods: &str, key: &str, window: Option<&str>) -> Option<Result<()>> {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let lua = window.and_then(|id| hypr_chord(mods, key, id))?;
+    Some(
+        run(Command::new("hyprctl").args(["dispatch", &lua]), None, true).and_then(|ran| {
+            let reply = String::from_utf8_lossy(&ran.stdout);
+            if reply.trim() == "ok" {
+                Ok(())
+            } else {
+                Err(Error::new(format!("hyprctl: {}", reply.trim())))
+            }
+        }),
+    )
+}
+
+/// The focused window from `swaymsg -t get_tree`: the leaf with `focused: true`.
+fn parse_sway(json: &str) -> Option<Window> {
+    fn find(node: &Value) -> Option<Window> {
+        if node.get("focused").and_then(Value::as_bool) == Some(true) && node.get("pid").is_some() {
+            let class = node
+                .get("app_id")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    node.pointer("/window_properties/class")
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or_default();
+            return Some(Window {
+                id: node.get("id")?.to_string(),
+                class: class.to_string(),
+            });
+        }
+        ["nodes", "floating_nodes"]
+            .iter()
+            .filter_map(|k| node.get(k)?.as_array())
+            .flatten()
+            .find_map(find)
+    }
+    let tree: Value = serde_json::from_str(json).ok()?;
+    // A workspace with no window focused is a window with an empty id.
+    Some(find(&tree).unwrap_or(Window {
+        id: String::new(),
+        class: String::new(),
+    }))
+}
+
+impl Desk for WaylandDesk {
+    fn focused(&mut self) -> Option<Window> {
+        let (mut cmd, parse): (Command, fn(&str) -> Option<Window>) =
+            if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+                let mut c = Command::new("hyprctl");
+                c.args(["-j", "activewindow"]);
+                (c, parse_hyprland)
+            } else if std::env::var_os("SWAYSOCK").is_some() {
+                let mut c = Command::new("swaymsg");
+                c.args(["-r", "-t", "get_tree"]);
+                (c, parse_sway)
+            } else {
+                return None;
+            };
+        let ran = run(&mut cmd, None, true).ok().filter(|r| r.ok)?;
+        parse(&String::from_utf8_lossy(&ran.stdout))
+    }
+
+    fn set(&mut self, text: &str, sensitive: bool) -> Result<()> {
+        let mut cmd = Command::new("wl-copy");
+        if sensitive {
+            cmd.arg("--sensitive");
+        }
+        cmd.args(["--type", TEXT]);
+        match run(&mut cmd, Some(text.as_bytes()), false)? {
+            r if r.ok => Ok(()),
+            _ => Err(Error::new("wl-copy failed")),
+        }
+    }
+
+    /// Served from here when the compositor has data-control, so the reads can be counted; else
+    /// by `wl-copy`, and the paste cannot be told from nothing.
+    fn offer(&mut self, text: &str) -> Result<()> {
+        self.reads = serve::offer(text).ok();
+        let Some(reads) = &self.reads else {
+            return self.set(text, true);
+        };
+        // A clipboard history reads a new offer on its own time. Let those reads come before the
+        // paste key, so the count the typist takes next holds them and they do not pass for it.
+        settled(
+            || reads.load(Ordering::SeqCst),
+            std::thread::sleep,
+            OFFER_QUIET,
+            OFFER_MAX,
+        );
+        Ok(())
+    }
+
+    fn reads(&mut self) -> Option<u32> {
+        self.reads.as_ref().map(|r| r.load(Ordering::SeqCst))
+    }
+
+    fn paste(&mut self, shift: bool, window: Option<&str>) -> Result<()> {
+        let mods = if shift { "CTRL SHIFT" } else { "CTRL" };
+        if let Some(sent) = hypr_send(mods, "V", window) {
+            return sent;
+        }
+        let mut cmd = Command::new("wtype");
+        cmd.args(["-M", "ctrl"]);
+        if shift {
+            cmd.args(["-M", "shift"]);
+        }
+        cmd.args(["-k", "v"]);
+        if shift {
+            cmd.args(["-m", "shift"]);
+        }
+        cmd.args(["-m", "ctrl"]);
+        wtype(&mut cmd)
+    }
+
+    fn enter(&mut self, window: Option<&str>) -> Result<()> {
+        if let Some(sent) = hypr_send("", "Return", window) {
+            return sent;
+        }
+        wtype(Command::new("wtype").args(["-k", "Return"]))
+    }
+}
+
+/// Watch `read` in steps of 10 ms (`wait` passes each) until it has held still for `quiet`, or
+/// `max` has passed; the last value. The time is the steps counted, so a test needs no clock.
+fn settled(
+    mut read: impl FnMut() -> u32,
+    mut wait: impl FnMut(Duration),
+    quiet: Duration,
+    max: Duration,
+) -> u32 {
+    let step = Duration::from_millis(10);
+    let (mut last, mut still, mut total) = (read(), Duration::ZERO, Duration::ZERO);
+    while still < quiet && total < max {
+        wait(step);
+        total += step;
+        match read() {
+            n if n != last => (last, still) = (n, Duration::ZERO),
+            _ => still += step,
+        }
+    }
+    last
+}
+
+fn wtype(cmd: &mut Command) -> Result<()> {
+    let ran = run(cmd, None, true)?;
+    if ran.ok {
+        Ok(())
+    } else {
+        Err(Error::new(format!("wtype: {}", ran.stderr.trim())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_late_reader_is_waited_for_and_a_chatty_one_is_bounded() {
+        // A history that reads 40 ms after the offer is in the count, and nothing more follows.
+        let mut calls = 0;
+        let late = settled(
+            || {
+                calls += 1;
+                u32::from(calls > 5)
+            },
+            |_| {},
+            Duration::from_millis(80),
+            Duration::from_millis(300),
+        );
+        assert_eq!(late, 1);
+        // No reader at all: the count is 0 and the wait is the quiet time, not the maximum.
+        let mut waited = Duration::ZERO;
+        assert_eq!(
+            settled(
+                || 0,
+                |d| waited += d,
+                Duration::from_millis(80),
+                Duration::from_millis(300)
+            ),
+            0
+        );
+        assert_eq!(waited, Duration::from_millis(80));
+        // A reader that never stops cannot hold the paste past the maximum.
+        let (mut n, mut waited) = (0, Duration::ZERO);
+        settled(
+            || {
+                n += 1;
+                n
+            },
+            |d| waited += d,
+            Duration::from_millis(80),
+            Duration::from_millis(300),
+        );
+        assert_eq!(waited, Duration::from_millis(300));
+    }
+
+    use super::*;
+
+    #[test]
+    fn the_hyprland_chord_names_its_window_and_refuses_odd_ids() {
+        let lua = hypr_chord("CTRL SHIFT", "V", "1f3a").unwrap();
+        assert!(lua.contains(r#"mods = "CTRL SHIFT", key = "V", window = "stableid:1f3a""#));
+        assert!(lua.contains(r#"w.stable_id ~= "1f3a""#));
+        assert!(
+            hypr_chord("", "Return", "1f3a")
+                .unwrap()
+                .contains(r#"mods = "", key = "Return""#)
+        );
+        for bad in ["", "0x55", r#"1"); os.exit() --"#, "12345678901234567"] {
+            assert_eq!(hypr_chord("CTRL", "V", bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hyprland_reports_the_stable_id_else_the_address_and_class() {
+        let w = parse_hyprland(r#"{"address":"0x55","class":"foot","title":"x"}"#).unwrap();
+        assert_eq!((w.id.as_str(), w.class.as_str()), ("0x55", "foot"));
+        let w = parse_hyprland(r#"{"address":"0x55","stableId":"1f3a","class":"foot"}"#).unwrap();
+        assert_eq!(w.id, "1f3a");
+        assert_eq!(parse_hyprland("{}").unwrap().id, "");
+        assert_eq!(parse_hyprland("not json"), None);
+    }
+
+    #[test]
+    fn sway_reports_the_focused_leaf() {
+        let tree = r#"{"id":1,"focused":false,"nodes":[{"id":2,"focused":false,"nodes":[
+            {"id":3,"focused":false,"pid":9,"app_id":"foot","nodes":[]},
+            {"id":4,"focused":true,"pid":10,"app_id":null,
+             "window_properties":{"class":"Gedit"},"nodes":[]}]}],"floating_nodes":[]}"#;
+        let w = parse_sway(tree).unwrap();
+        assert_eq!((w.id.as_str(), w.class.as_str()), ("4", "Gedit"));
+        let none = r#"{"id":1,"focused":true,"nodes":[],"floating_nodes":[]}"#;
+        assert_eq!(parse_sway(none).unwrap().id, "");
+    }
+}

@@ -1,0 +1,6 @@
+# GPUI 0.3.0 needs Rust 1.100 or later. The flake reads this file through rust-overlay,
+# and rustup reads it too, so a build outside Nix gets the same compiler.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy", "rust-src"]
+profile = "minimal"

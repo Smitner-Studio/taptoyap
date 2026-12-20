@@ -1,0 +1,204 @@
+//! The three quiet clicks: listening started, done, problem.
+//!
+//! Synthesized here (a sine with a 1 ms rise and a fast fall, about -20 dBFS, 48 kHz mono
+//! 16-bit), so nothing is bundled or fetched and there is no licence to carry. Written once at
+//! start under `$XDG_RUNTIME_DIR` and played with `pw-play`, a process with no window, so a click
+//! never takes focus. A click is a courtesy: a missing player or sink never fails a yap.
+//!
+//! The listening click plays on `Event::CaptureStarted`, when the microphone has really begun
+//! (never on the trigger); done when the yap ends; problem on any `Event::Error`. The core tells
+//! the phrase judge that `CLICK_GUARD` of audio after the first sound is not speech, so the listening
+//! click is not heard as words or as the yap still going.
+
+use crate::capture::wav;
+use crate::event::{Bus, Event, State};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const RATE: u32 = 48_000;
+const AMP: f64 = 0.1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cue {
+    Listening,
+    Done,
+    Problem,
+}
+
+impl Cue {
+    const ALL: [Cue; 3] = [Cue::Listening, Cue::Done, Cue::Problem];
+
+    fn file(self) -> &'static str {
+        match self {
+            Cue::Listening => "listening.wav",
+            Cue::Done => "done.wav",
+            Cue::Problem => "problem.wav",
+        }
+    }
+
+    /// One click: (start ms, Hz, fall time constant ms, gain). Rising pitch opens, one tick
+    /// closes, and problem is low and slow, so the three read apart.
+    fn ticks(self) -> &'static [(f64, f64, f64, f64)] {
+        match self {
+            Cue::Listening => &[(0.0, 1300.0, 9.0, 1.0), (70.0, 1950.0, 9.0, 1.0)],
+            Cue::Done => &[(0.0, 1100.0, 12.0, 0.9)],
+            Cue::Problem => &[(0.0, 330.0, 28.0, 1.4), (130.0, 250.0, 28.0, 1.4)],
+        }
+    }
+}
+
+/// The cue an event sounds, if any.
+pub fn cue_for(event: &Event) -> Option<Cue> {
+    match event {
+        Event::CaptureStarted => Some(Cue::Listening),
+        Event::State(State::Finishing) => Some(Cue::Done),
+        Event::Error(_) => Some(Cue::Problem),
+        _ => None,
+    }
+}
+
+/// A cue as a complete WAV file.
+pub fn synth(cue: Cue) -> Vec<u8> {
+    let ticks = cue.ticks();
+    let end_ms = ticks.iter().map(|t| t.0 + 8.0 * t.2).fold(0.0, f64::max);
+    let n = (end_ms * f64::from(RATE) / 1000.0) as usize;
+    let pcm: Vec<i16> = (0..n)
+        .map(|i| {
+            let ms = i as f64 * 1000.0 / f64::from(RATE);
+            let v: f64 = ticks
+                .iter()
+                .filter(|t| ms >= t.0)
+                .map(|&(at, hz, tau, gain)| {
+                    let d = ms - at;
+                    let rise = d.min(1.0);
+                    gain * rise
+                        * (-d / tau).exp()
+                        * (2.0 * std::f64::consts::PI * hz * d / 1000.0).sin()
+                })
+                .sum();
+            ((v * AMP).clamp(-1.0, 1.0) * 32767.0).round() as i16
+        })
+        .collect();
+    wav(RATE, &pcm)
+}
+
+fn render(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for cue in Cue::ALL {
+        std::fs::write(dir.join(cue.file()), synth(cue))?;
+    }
+    Ok(())
+}
+
+fn play(file: PathBuf) {
+    std::thread::spawn(move || {
+        let Ok(mut child) = Command::new("pw-play")
+            .args(["--media-role=Notification"])
+            .arg(file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        // A player with no sink to drain into waits for ever: bound it.
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+}
+
+/// The cue an event sounds while the clicks are on; `Event::Config` switches them (`sounds.clicks`).
+fn cue_when(on: &mut bool, event: &Event) -> Option<Cue> {
+    if let Event::Config(c) = event {
+        *on = c.sounds.clicks;
+    }
+    cue_for(event).filter(|_| *on)
+}
+
+/// Play the clicks for the bus's events, on a thread of their own, while `sounds.clicks` is on
+/// (`clicks` at start, then each `Event::Config`). Does nothing if the files cannot be written.
+pub fn start(bus: &Bus, clicks: bool) {
+    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return;
+    };
+    let dir = PathBuf::from(runtime).join("taptoyap-clicks");
+    if render(&dir).is_err() {
+        return;
+    }
+    let events = bus.subscribe();
+    std::thread::spawn(move || {
+        let mut on = clicks;
+        for event in events {
+            if let Some(cue) = cue_when(&mut on, &event) {
+                play(dir.join(cue.file()));
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::CLICK_GUARD;
+
+    #[test]
+    fn each_moment_has_its_click() {
+        assert_eq!(cue_for(&Event::CaptureStarted), Some(Cue::Listening));
+        assert_eq!(cue_for(&Event::State(State::Finishing)), Some(Cue::Done));
+        assert_eq!(cue_for(&Event::Error("x".into())), Some(Cue::Problem));
+        // A paste that did not land is told once as an error (the cue), once to the pop-up (no cue).
+        assert_eq!(cue_for(&Event::Paste(crate::event::Paste::Unpasted)), None);
+        // Not the trigger: the state only becomes listening, and the click waits for sound.
+        assert_eq!(cue_for(&Event::State(State::Listening)), None);
+        assert_eq!(cue_for(&Event::State(State::Idle)), None);
+        assert_eq!(cue_for(&Event::Level(0.5)), None);
+    }
+
+    #[test]
+    fn a_reload_switches_the_clicks_on_and_off() {
+        let config = |clicks| {
+            let text = format!("[sounds]\nclicks = {clicks}");
+            Event::Config(std::sync::Arc::new(
+                crate::config::Config::from_toml(&text).unwrap(),
+            ))
+        };
+        let mut on = false;
+        assert_eq!(cue_when(&mut on, &Event::CaptureStarted), None);
+        assert_eq!(cue_when(&mut on, &config(true)), None);
+        assert_eq!(
+            cue_when(&mut on, &Event::CaptureStarted),
+            Some(Cue::Listening)
+        );
+        assert_eq!(cue_when(&mut on, &config(false)), None);
+        assert_eq!(cue_when(&mut on, &Event::Error("x".into())), None);
+    }
+
+    #[test]
+    fn a_click_is_a_short_quiet_wav() {
+        for cue in Cue::ALL {
+            let wav = synth(cue);
+            assert_eq!(&wav[..4], b"RIFF");
+            assert_eq!(&wav[8..16], b"WAVEfmt ");
+            let pcm: Vec<i16> = wav[44..]
+                .chunks(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap();
+            let ms = pcm.len() * 1000 / RATE as usize;
+            assert!((50..400).contains(&ms), "{cue:?} lasts {ms} ms");
+            assert!((1000..9000).contains(&peak), "{cue:?} peaks at {peak}");
+        }
+        // The listening click ends well inside the core's click guard.
+        let ms = (synth(Cue::Listening).len() - 44) / 2 * 1000 / RATE as usize;
+        assert!(Duration::from_millis(ms as u64) < CLICK_GUARD);
+    }
+}

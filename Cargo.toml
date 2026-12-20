@@ -1,0 +1,40 @@
+[package]
+name = "taptoyap"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Tap your earbud and yap; your words land in any app"
+license = "Apache-2.0"
+repository = "https://github.com/Smitner-Studio/taptoyap"
+publish = false
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+# transcribe.cpp (the library Hex and Handy run their models through); its -sys crate builds the
+# C++ with cmake. Vulkan is compiled in for Whisper on the GPU; Parakeet stays on the CPU.
+transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["vulkan"] }
+# The pop-up: a layer-shell overlay drawn by GPUI (the one UI toolkit: pop-up and settings window).
+gpui = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+# The tray: StatusNotifierItem over D-Bus. async-io because GPUI already brings that runtime.
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
+# One ioctl (EVIOCGRAB), poll and the input_event layout: the whole evdev surface, no evdev crate.
+libc = "0.2"
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component"] }
+# The clipboard offer for a paste, served here so a read can be counted (data-control, wlroots
+# desks); both are in the lock already, through GPUI.
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
+
+# Three restriction lints, picked one by one (never the whole group): an unsafe block says why it
+# is safe, and no debug print or placeholder reaches main.
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"
+
+[profile.release]
+strip = true
+lto = "thin"

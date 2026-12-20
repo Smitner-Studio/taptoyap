@@ -1,0 +1,227 @@
+{
+  description = "Tap to Yap: tap your earbud and yap; your words land in any app";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    # Builds the dependencies as their own derivation, keyed by Cargo.lock, so an app change
+    # rebuilds only the app (GPUI and transcribe.cpp stay in the store).
+    crane.url = "github:ipetkov/crane";
+    # The RustSec advisory database, pinned like any input so `task lint` audits Cargo.lock
+    # offline and the same way on every machine. A release bumps it:
+    # `nix flake update advisory-db`.
+    advisory-db = {
+      url = "github:rustsec/advisory-db";
+      flake = false;
+    };
+  };
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+      crane,
+      advisory-db,
+    }:
+    let
+      # Linux first (Wayland only). Other platforms come with contributors.
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      forAllSystems =
+        f:
+        nixpkgs.lib.genAttrs systems (
+          system:
+          f (
+            import nixpkgs {
+              inherit system;
+              overlays = [ rust-overlay.overlays.default ];
+            }
+          )
+        );
+      # The one toolchain pin: rust-toolchain.toml.
+      toolchainFor = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+      # What the transcribe.cpp build needs (its -sys crate runs cmake): the Vulkan loader and
+      # headers, and glslc for the shaders. The CPU is pinned to x86-64-v3 so a build on one
+      # machine runs on another (the default is the build host's own, `-march=native`).
+      nativeDeps = pkgs: [
+        pkgs.cmake
+        pkgs.pkg-config
+        pkgs.shaderc
+      ];
+      nativeLibs = pkgs: [
+        pkgs.spirv-headers
+        pkgs.vulkan-headers
+        pkgs.vulkan-loader
+      ];
+      nativeEnv.TRANSCRIBE_CMAKE_ARGS = "-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON";
+      # The UI's native pieces (GPUI on Wayland): `build` to compile against, `runtime` to find
+      # at run time (GPUI loads Wayland, xkbcommon and Vulkan with dlopen).
+      uiNative = pkgs: {
+        build = [
+          pkgs.fontconfig
+          pkgs.freetype
+          pkgs.libxkbcommon
+          pkgs.wayland
+        ];
+        runtime = [
+          pkgs.fontconfig
+          pkgs.libxkbcommon
+          pkgs.vulkan-loader
+          pkgs.wayland
+        ];
+      };
+    in
+    {
+      packages = forAllSystems (
+        pkgs:
+        let
+          craneLib = (crane.mkLib pkgs).overrideToolchain toolchainFor;
+          cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+          models = import ./nix/models.nix { inherit pkgs; };
+          ui = uiNative pkgs;
+          runtimeTools = [
+            pkgs.wl-clipboard
+            pkgs.wtype
+            pkgs.pipewire
+          ];
+          # What the dependency build and the app build share. The dependencies see only
+          # Cargo.toml and Cargo.lock (crane stubs the sources), so they rebuild when those change.
+          common = {
+            pname = "taptoyap";
+            version = cargoToml.package.version;
+            # Only what cargo reads (the README too: `taptoyap words` prints its Teach section),
+            # so a script or other doc change is not a rebuild.
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./README.md
+                ./src
+                ./tests
+              ];
+            };
+            strictDeps = true;
+            # The tests run in `task test`; building the package does not run them again.
+            doCheck = false;
+            nativeBuildInputs = nativeDeps pkgs;
+            buildInputs = nativeLibs pkgs ++ ui.build;
+            inherit (nativeEnv) TRANSCRIBE_CMAKE_ARGS;
+            # At most 6 rustc at once (about 4 GiB at peak), however many cores the builder
+            # offers: the biggest crates need over 1.5 GiB each, so 32 jobs can reach 50 GiB.
+            # 0 means "all cores" to Nix, so it is capped too.
+            preBuild = ''
+              if [ "''${NIX_BUILD_CORES:-0}" -eq 0 ] || [ "$NIX_BUILD_CORES" -gt 6 ]; then
+                export NIX_BUILD_CORES=6
+              fi
+              export CARGO_BUILD_JOBS=$NIX_BUILD_CORES
+            '';
+          };
+          # GPUI, transcribe.cpp and the rest, built once per Cargo.lock and kept in the store. The
+          # app's own version is not theirs: they see Cargo.toml and Cargo.lock with it held at
+          # 0.0.0, rewritten at evaluation so a release bump yields the same derivation. The
+          # source keeps the name "source" (the app's own), or rustc's remapped paths would
+          # differ and cargo would rebuild the dependencies inside the app build.
+          depsSrc =
+            let
+              v = cargoToml.package.version;
+              held =
+                file: from: to:
+                pkgs.writeText (baseNameOf file) (builtins.replaceStrings [ from ] [ to ] (builtins.readFile file));
+              toml = held ./Cargo.toml "\nversion = \"${v}\"\n" "\nversion = \"0.0.0\"\n";
+              lock =
+                held ./Cargo.lock "name = \"taptoyap\"\nversion = \"${v}\"\n"
+                  "name = \"taptoyap\"\nversion = \"0.0.0\"\n";
+            in
+            pkgs.runCommand "source" { } ''
+              mkdir -p $out/src
+              cp ${toml} $out/Cargo.toml
+              cp ${lock} $out/Cargo.lock
+              touch $out/src/main.rs $out/src/lib.rs
+            '';
+          cargoArtifacts = craneLib.buildDepsOnly (
+            common
+            // {
+              version = "0.0.0";
+              dummySrc = craneLib.mkDummySrc { src = depsSrc; };
+            }
+          );
+        in
+        {
+          default = craneLib.buildPackage (
+            common
+            // {
+              inherit cargoArtifacts;
+              nativeBuildInputs = common.nativeBuildInputs ++ [ pkgs.makeWrapper ];
+              # The typing and click commands the binary runs (src/typing/desk.rs, src/ui/sounds.rs),
+              # the microphone (`pw-cat`), where the models are (TAPTOYAP_MODEL_DIR), and the
+              # libraries GPUI opens at run time.
+              postInstall = ''
+                install -Dm644 ${./share/applications/taptoyap.desktop} $out/share/applications/taptoyap.desktop
+                install -Dm644 ${./share/icons/hicolor/scalable/apps/taptoyap.svg} $out/share/icons/hicolor/scalable/apps/taptoyap.svg
+                wrapProgram $out/bin/taptoyap \
+                  --set-default TAPTOYAP_MODEL_DIR ${models.dir} \
+                  --prefix PATH : ${pkgs.lib.makeBinPath runtimeTools} \
+                  --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath ui.runtime}
+              '';
+              meta = {
+                description = cargoToml.package.description;
+                license = pkgs.lib.licenses.asl20;
+                mainProgram = "taptoyap";
+                platforms = pkgs.lib.platforms.linux;
+              };
+            }
+          );
+        }
+      );
+
+      devShells = forAllSystems (
+        pkgs:
+        let
+          ui = uiNative pkgs;
+        in
+        {
+          default = pkgs.mkShell {
+            packages = [
+              (toolchainFor pkgs)
+              pkgs.cargo-audit
+              pkgs.cargo-deny
+              pkgs.desktop-file-utils
+              pkgs.go-task
+              pkgs.jq
+              pkgs.nixfmt
+              pkgs.shellcheck
+              pkgs.wl-clipboard
+              pkgs.wtype
+              pkgs.pipewire
+            ]
+            ++ nativeDeps pkgs;
+            buildInputs = nativeLibs pkgs ++ ui.build;
+            inherit (nativeEnv) TRANSCRIBE_CMAKE_ARGS;
+            # What `task lint` audits Cargo.lock against, and the day the pin was taken.
+            ADVISORY_DB = "${advisory-db}";
+            ADVISORY_DB_DATE =
+              let
+                d = advisory-db.lastModifiedDate;
+              in
+              "${builtins.substring 0 4 d}-${builtins.substring 4 2 d}-${builtins.substring 6 2 d}";
+            # `cargo run` here finds the default engine's model (Whisper) only, and the libraries
+            # GPUI opens at run time; `task try` runs the packaged build, which carries both.
+            TAPTOYAP_MODEL_DIR = (import ./nix/models.nix { inherit pkgs; }).devDir;
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath ui.runtime;
+          };
+        }
+      );
+
+      nixosModules.default = import ./nix/nixos-module.nix self;
+      homeManagerModules.default = import ./nix/hm-module.nix self;
+
+      formatter = forAllSystems (pkgs: pkgs.nixfmt);
+    };
+}

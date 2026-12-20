@@ -1,0 +1,65 @@
+version: "3"
+
+# Run inside `nix develop`, which provides the pinned toolchain.
+
+tasks:
+  build:
+    desc: "Build the debug binary - task build"
+    cmds:
+      - cargo build --locked
+
+  test:
+    desc: "Run the unit tests - task test"
+    cmds:
+      - cargo test --locked
+
+  lint:
+    desc: "Check Rust and Nix formatting, run clippy with warnings as errors, fail on a dependency whose licence is not on the allowlist in deny.toml or that does not come from crates.io, validate the desktop file, and audit Cargo.lock offline against the pinned RustSec advisory database (its date is printed) - task lint"
+    cmds:
+      - cargo fmt --check
+      - set -o pipefail; git ls-files -z '*.nix' | xargs -0 -r nixfmt --check
+      - cargo clippy --locked --all-targets -- -D warnings
+      - set -o pipefail; git ls-files -z '*.sh' | xargs -0 -r shellcheck
+      - cargo deny --locked check licenses sources
+      - echo "advisory database pinned on ${ADVISORY_DB_DATE:?run inside nix develop}"
+      - cargo audit --no-fetch --db "${ADVISORY_DB:?run inside nix develop}" --ignore yanked
+      - desktop-file-validate share/applications/taptoyap.desktop
+      - task: size
+
+  size:
+    desc: "Print the repo's size (Rust lines, direct and locked crates) so every merge sees its growth - task size"
+    cmds:
+      - >-
+        set -o pipefail;
+        lines=$(git ls-files -z '*.rs' | xargs -0 -r cat | wc -l);
+        direct=$(cargo metadata --locked --no-deps --format-version 1 | jq '[.packages[].dependencies[] | select(.kind == null)] | length');
+        locked=$(grep -c '^name = ' Cargo.lock);
+        echo "size: rust_lines=$lines crates_direct=$direct crates_locked=$locked"
+
+  try-build:
+    desc: "Build this checkout's package with Nix and print its store path, the build half of task try - task try-build"
+    summary: |
+      What `task try` builds, alone. A revision built once is a store hit, so building it ahead
+      (this entry) makes the `task try` of that revision start at once.
+    cmds:
+      - nix build --no-link --print-out-paths .#default
+
+  try:
+    desc: "Build and run taptoyap from this checkout, pausing an installed Tap to Yap while it runs - task try"
+    summary: |
+      Builds this checkout's package with Nix (task try-build: the flake's pinned toolchain, models
+      and runtime tools; nothing is installed outside the store, and a revision already built here
+      is a store hit) and runs its `taptoyap run` (nix/try.sh). An installed Tap to Yap (the Home
+      Manager module's user service) is stopped for the try and started again when it ends,
+      Ctrl+C and a crash included. The binds are not touched: the Home Manager module's binds call
+      `taptoyap tap down|up` and `taptoyap sent`, which reach whichever instance owns the socket,
+      so while the service is paused they drive this build. Without the module, bind Super's press
+      and release to `taptoyap tap down|up` and Enter to `taptoyap sent` yourself. No config file
+      is edited.
+      Words are typed by the config at $XDG_CONFIG_HOME/taptoyap/config.toml.
+    cmds:
+      - >-
+        set -o pipefail;
+        out=$(task --silent try-build | tail -n 1);
+        test -x "$out/bin/taptoyap";
+        bash nix/try.sh "$out/bin/taptoyap"

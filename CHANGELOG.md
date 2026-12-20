@@ -1,0 +1,199 @@
+# Changelog
+
+All notable changes to Tap to Yap are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+A change adds its line under Unreleased; a release moves them into the new version's block and
+bumps the RustSec advisory database that `task lint` audits against (`nix flake update
+advisory-db`, then `task lint`).
+
+## [Unreleased]
+
+### Added
+
+### Changed
+
+### Fixed
+
+### Removed
+
+## [0.1.0] - 2026-12-20
+
+The first release: tap an earbud or double-tap Super, speak, and the words are typed into the
+window you were in. Linux on Wayland (NixOS), Apache-2.0.
+
+### Added
+
+#### Yapping
+
+- **Start and stop a yap**: tap the play/pause button of a Bluetooth earbud, or double-tap Super.
+  A yap ends on a tap, on Enter, or after 3 seconds of quiet (`audio.quiet_end`, or `"off"`).
+  `taptoyap toggle`, `on`, `off` and `status` drive a running instance from a script (with none
+  running they say `taptoyap is not running` and exit 1), and `taptoyap reload` re-reads the config
+  file.
+- **The earbud tap** reads only a Bluetooth AVRCP input device: the bus, name and keys are checked
+  in sysfs, so no keyboard, mouse or other device is ever opened, and a Bluetooth keyboard's media
+  keys never start a yap. While the app is on, the earbud is grabbed so the tap does not also play
+  or pause music; switching the app off gives it back. An earbud that connects later is picked up
+  without a restart. `trigger.bluetooth_tap = false` turns it off.
+- **Double-tap Super and Enter** come from compositor binds that call `taptoyap tap down`,
+  `tap up` and `sent`; the app counts the taps (Super up within 300 ms of down, two within
+  400 ms), and Super with another key or the mouse is no tap. Enter ends a running yap, types the
+  text, then presses Enter for you. Nothing ever reads the keyboard. The verbs send their line and
+  exit at once, and exit silently when the app is not running.
+- **The yap is typed once, when it ends**: the pop-up shows your words as you speak, but nothing
+  reaches the app until the yap is over. Then the whole yap is read once more with all its context
+  and pasted in one go, so a mid-yap mishearing is never typed and left behind. The text goes in by
+  clipboard plus paste key (Ctrl+Shift+V in a terminal, Ctrl+V elsewhere), umlauts intact. The
+  words stay on the clipboard after every paste, landed or not, so a miss is one Ctrl+V away; the
+  clipboard as it was before is replaced by the last yap, as in most dictation apps. Any window
+  class containing "term", and Tilix, counts as a terminal; one the built-in rules miss, such as a dropdown terminal, goes in
+  `typing.terminals`, a list of window classes. On Hyprland only the window the yap started in
+  receives it. While you are in another app the pop-up stays up ("Waiting for firefox: go back to
+  it") and fades when the words land.
+- **A paste that lands nowhere stays on your clipboard, with a message**: on Hyprland, Sway and
+  other desks with data-control, Tap to Yap offers the text itself and sees whether a program
+  read it. None within half a second, or the start window never came back, and the words stay on
+  the clipboard, no Enter follows, the problem sound plays and
+  the pop-up says "Went nowhere! Paste it from your clipboard." The pop-up's edge and that line
+  turn red in both styles, and in the Full pop-up the figure throws both hands up, head tilted and
+  mouth open (one more frame per figure, about 12 KB each), so a lost yap pulls the eye. Text from
+  a server is joined onto one line, so a newline never sends a chat message mid-yap. "Went nowhere"
+  is right with a clipboard history running: a history's own read of the words no longer counts as
+  the paste.
+- **Speech engines** through transcribe.cpp, with the models pinned and built in by Nix (the app
+  downloads nothing at run time): Whisper large-v3-turbo on the GPU through Vulkan is the default
+  and falls back to the CPU if the GPU will not load it; Parakeet TDT 0.6B v3 on the CPU is
+  `engine.name = "parakeet"`; `engine.name = "endpoint"` sends the whole yap to your own
+  OpenAI-compatible transcription server (the pop-up then shows only the level and time).
+  `engine.model` names the server's model, or a model file that replaces the packaged one.
+- **Words that were said, and only those**: a pause detector decides what is speech, and a run
+  of sound counts as words only when it is voiced (the last 60 ms repeat at a pitch, as a vowel
+  does and a breath does not, however loud or long). Quiet, breath, room noise and the click of
+  the tap that ended the yap never reach the model, a long sentence is cut in a pause and not in a
+  word, and Whisper is told to drop segments it judges non-speech, so a yap that held only a
+  breath reads nothing instead of "Thank you.", "Hey" or "Let me see."
+- **Quiet clicks** for listening (once the microphone really delivers sound), done and problem,
+  played with `pw-play`; `sounds.clicks = false` turns them off.
+- **A hung model does not freeze the app, and a slow one is not taken for hung**: each reading of
+  a local model is judged by its own length, 10 s plus three times its audio; one that takes
+  longer is given up, the words the pop-up showed are typed, the error is shown and the model is
+  loaded again for the next yap. A yap with no speech queues no final reading, and speech the
+  engine reads as no words says "it heard no words" with the problem sound instead of ending as
+  done with nothing typed. A change to the engine, the words or the microphone loads the model
+  right then, not at the next tap, so the first words of the next yap are heard. `taptoyap`
+  commands give up after 30 s without an answer.
+- **A stop does not lose the yap**: `taptoyap run` answers SIGTERM, SIGINT and SIGHUP like the
+  tray's Quit. The yap in progress is ended and typed and the process exits 0, so a service
+  restart or a logout loses no words; a second signal exits at once. Quit
+  waits for the yap to be typed rather than dropping it. If the typing thread ever crashes, the
+  app says so and exits non-zero so the service starts it again.
+- **Idle costs nothing**: between yaps the app sleeps until something is said, about 7 wakeups
+  over a minute instead of about 80 a second.
+
+#### The pop-up and tray
+
+- **The Full pop-up** (default, `ui.popup = "full"`): a card with a figure standing by, Glen or
+  Linda (`ui.persona`), dark between words and lit while you talk, with a voice wave, the timer
+  and your newest words beside it. On Hyprland the head follows the mouse pointer smoothly, up to
+  30 degrees each way and 15 up or down, and faces front without Hyprland. It opens on the screen
+  the yap started on. The figures are baked images (a grid of 9 by 3 head poses, about 770 KB), so
+  the app carries no 3D engine.
+- **The preview shows how you said it** (both styles): the newest words are dimmer and settle to
+  full when the next arrive, a word said loudly (6 dB over the yap's own median) is bold, and a
+  word the model was unsure of has a dotted underline. Nothing on the line moves when a word turns
+  bold. With Parakeet each word is measured and scored by the model; with Whisper, which gives no
+  word places or confidence, emphasis is per refresh and nothing is underlined. The typed text is
+  unchanged. The thresholds come from one spoken sentence and are worth re-checking on real
+  speech.
+- **The Minimal pop-up** (`ui.popup = "minimal"`): a slim capsule at the bottom centre with the
+  wave, the timer and one line of words. Both are layer-shell overlays that are click-through and
+  never take focus.
+- **The tray**: a microphone icon, dimmed while off, red while yapping. A left click switches Tap
+  to Yap on or off; the menu says "Start yapping" or "Stop yapping", opens Settings and quits. With
+  no tray host the app runs without an icon.
+- **A launcher entry** (`taptoyap open`) starts Tap to Yap again after a quit, or opens its settings
+  when it is already running.
+
+#### Settings and words
+
+- **A settings window**, from the tray or the launcher: a floating panel in the screen corner that
+  follows your system's light or dark theme. It sets the engine, the triggers, stop-after-quiet,
+  the pop-up style and figure (shown live; "Hear me" opens the microphone for the stage until you
+  click it again, the quiet that ends a yap passes, a real yap starts or the window closes, and
+  types nothing), the clicks, the microphone and the tidy-up server. It shows no file path and no
+  word list; words are taught through the README's one agent prompt. The panel closes when you
+  click away from it, and nothing in it changes size while you use it. On Hyprland it fits a short
+  screen (its sections scroll inside it) and counts a turned monitor's width and height the right
+  way round. There is no save button: each change is checked, written to `config.toml` and applied at once, and a value the
+  config refuses shows its reason and leaves the file as it was. It writes only values that differ
+  from the defaults, so a later default reaches you; it rewrites the file whole, so comments and
+  key order are not kept.
+- **One config file**, `~/.config/taptoyap/config.toml`, every key with a default. A mistyped key
+  is an error, not a silent no-op, and every key takes effect on `taptoyap reload`; a speech model
+  is loaded again at the next yap only when the change can reach it.
+- **Your words** live in `words.jsonl` beside it: one JSON object per line with `term` and
+  optionally `said` and `note`, checked by `words.schema.json`. The speech model is told the first
+  60 terms, the tidy-up all of them. A bad line is skipped with one message naming file, line and
+  field. `said` is the wrong spellings the speech model writes for a word; only the tidy-up reads
+  it, so it does nothing with the tidy-up off.
+- **Tell your agent**: the README's one prompt installs Tap to Yap (on NixOS, or says plainly that
+  it is NixOS on Wayland for now) and teaches it your words in one go: it finds your names,
+  projects, products, jargon and acronyms from what it can see without asking, puts the ones that
+  came out wrong first (only the first 60 reach the speech model), leaves out ordinary words and
+  anything private, keeps the lines already in the file, reloads until nothing is skipped and shows
+  what it added as proven or guessed. The website's agent block is this text. `taptoyap words`
+  prints it with the file's reference, where the file is, how many words each model reads,
+  whether the tidy-up is on and the lines skipped, without the app running, and `taptoyap reload`
+  (and `status`) answer `words=<n> skipped=<m>` and, when a line was skipped,
+  `first_skip=line N: why`, so an agent checks its own work in one command.
+
+#### The tidy-up (optional)
+
+- **Tidy-up through your own server**: `tidy.on = true` sends the whole yap once, when it ends,
+  to an OpenAI-compatible chat server (`endpoint.url`, `model`, and a key read from
+  `endpoint.key_file` on every call, never stored or logged), which removes fillers and fixes
+  punctuation. Plain `http://` only; put a local proxy in front of a cloud service. A yap under
+  four words is not sent. It leaves a spoken self-correction as said. On any error, timeout or an
+  answer that lost or added words, the words as heard are typed with one error. An answer whose
+  last word is none of the speaker's last three (a closing "Okay." or "Thank you." added after the
+  words) is refused the same way, however long the dictation; a trailing filler it strips ("um",
+  "you know") still passes.
+
+#### Install and build
+
+- **NixOS and Home Manager modules**: `programs.taptoyap.enable = true;` in each. The NixOS module
+  installs the package and one udev rule that lets your login read your earbud's AVRCP input and
+  nothing else. The Home Manager module runs `taptoyap run` as a user service and, on Hyprland
+  (Lua config), binds double-tap Super and Enter. `settings` seeds `config.toml` once and never
+  overwrites it, and the service opens no internet socket unless `allowNetwork = true`.
+- **Privacy**: no telemetry, no update check, no model download, and nothing leaves the machine
+  unless an endpoint is configured, and then only to that address.
+- **A Nix package** built with crane: the dependencies (GPUI, transcribe.cpp) are their own
+  derivation, so a change to the app rebuilds only the app, and a new version (a release) reuses
+  the dependency build, because it is built with the app's own version held fixed. The build
+  compiles at most 6 crates at once (peak memory near 4 GiB).
+- **A short README a stranger can follow**: the characters, the one prompt to paste to an agent,
+  and "Install on NixOS" as one complete `flake.nix`. The config, your own server, the models and
+  their credits, and the build are collapsed blocks at its end, and an under-construction banner
+  opens it (`img/under-construction.gif`, 9 KB). There is no `docs/` folder: `AGENTS.md` is what
+  an agent working on the code needs, and its "How the code fits" maps the code. The README names
+  the copyright holder.
+- **For contributors**: `task lint` (formatting, clippy, the dependency licence check and a
+  `size:` line), `task test`, and `task try` (runs this checkout, pausing an installed instance and
+  restoring it; `task try-build` builds what it builds, alone, so a revision built ahead starts at
+  once). `task lint` also audits the dependencies against a RustSec advisory pin (`cargo audit`,
+  offline) and fails on an `unsafe` block without a `// SAFETY:` comment.
+
+### Known limits
+
+- **Whispered speech is not taken for words.** It has no pitch, so the voiced-speech check treats
+  it like a breath and a whispered yap reads nothing. Speak at a normal voice.
+- **A paste that lands nowhere stays on your clipboard.** Some apps ignore a pasted yap, and a desk
+  without data-control cannot tell: there the pop-up says nothing. The words are on your clipboard
+  either way, and where it can tell the pop-up says so.
+- **A yap finished with the pointer over another app waits.** The words wait for you to go back to
+  the window it started in; a Wayland app only takes the clipboard when it has focus.
+- **Went nowhere can miss an app that reads the clipboard** without a text field to put it in, such
+  as a media player or a browser page with no field focused.

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/smitner-studio/taptoyap/words.schema.json",
+  "title": "A Tap to Yap word",
+  "description": "One line of words.jsonl (JSON Lines: one of these objects per line, blank lines ignored). The file lives beside config.toml, by default ~/.config/taptoyap/words.jsonl.",
+  "type": "object",
+  "required": ["term"],
+  "additionalProperties": false,
+  "properties": {
+    "term": {
+      "description": "The word exactly as it should be written. Goes to the speech model's prompt (the first 60 in file order) and to the tidy-up.",
+      "type": "string",
+      "minLength": 1
+    },
+    "said": {
+      "description": "The wrong spellings the speech model writes for this word in a transcript, spelled the way the model spells them (\"smit ner\" for Smitner). Read by the tidy-up only, to put them right; the speech model is never told it.",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "note": {
+      "description": "For whoever keeps the file. Never sent anywhere.",
+      "type": "string"
+    }
+  },
+  "examples": [
+    { "term": "Smitner" },
+    { "term": "NixOS", "said": ["nix oh ess", "nicks os"], "note": "the operating system" }
+  ]
+}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Tap to Yap
+Comment=Tap, speak, and your words are typed into the window you were in
+Exec=taptoyap open
+Icon=taptoyap
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=dictation;speech;voice;
