@@ -71,7 +71,14 @@ pub fn check(raw: &str, out: &str, glossary: &[String]) -> Result<String> {
         .filter(|w| !spoken_number(std::slice::from_ref(w)))
         .collect();
     if want.len() >= 3 {
-        let shared = content_words(out).intersection(&want).count();
+        let kept = content_words(out);
+        // A name the words list put right ("glenn" to "Glen") is a said word kept, in its spelling.
+        let spelled: HashSet<String> = glossary.iter().flat_map(|g| content_words(g)).collect();
+        let respelled = kept
+            .iter()
+            .filter(|w| spelled.contains(*w) && !want.contains(*w))
+            .count();
+        let shared = kept.intersection(&want).count() + respelled;
         if shared * 2 < want.len() {
             return Err(Error::new(format!(
                 "the answer keeps {shared} of {} content words",
@@ -163,6 +170,15 @@ mod tests {
         let raw = "so I think we should ship the build to the studio on Friday um yeah";
         let out = "So I think we should ship the build to the studio on Friday.";
         assert!(check(raw, out, &[]).is_ok());
+    }
+
+    #[test]
+    fn names_put_right_from_the_glossary_are_not_lost_content() {
+        // Three of the five content words are respelled: the model did what it was asked.
+        let raw = "ask glenn and lindah about the hyperland config";
+        let out = "Ask Glen and Linda about the Hyprland config.";
+        let glossary = ["Glen", "Linda", "Hyprland"].map(String::from);
+        assert_eq!(check(raw, out, &glossary).unwrap(), out);
     }
 
     #[test]

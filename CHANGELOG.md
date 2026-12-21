@@ -18,6 +18,17 @@ advisory-db`, then `task lint`).
 
 ### Removed
 
+## [0.1.1] - 2026-12-21
+
+### Added
+
+- **A live check of the tidy-up against a real model**: `cargo test --test live_tidy -- --ignored --nocapture` runs the real tidy-up on twenty transcripts (fillers, a trailing "um", names from the words list, numbers, an instruction inside the text, German, a long one) against the endpoint named by `TAPTOYAP_TIDY_URL`, `TAPTOYAP_TIDY_MODEL` and, optionally, `TAPTOYAP_TIDY_KEY_FILE`, and prints each answer with its time and whether the guard took it.
+
+### Fixed
+
+- **An earbud's thump or a hard key press at the end of a yap is no longer read with the last words**: the last piece is cut after the last stretch of speech that holds a pitch, not after any sound as long as a word, so a thump of 100 ms or more (it has no pitch) that came within the pause that ends the yap no longer gives the speech model something to write "Okay." or "Thank you." for.
+- **The tidy-up keeps a dictation whose names the words list puts right**: "ask glenn and lindah about the hyperland config" tidied to "Ask Glen and Linda about the Hyprland config." was refused as losing content words, so the words as heard were typed; a name respelled from the words list now counts as a said word kept.
+
 ## [0.1.0] - 2026-12-20
 
 The first release: tap an earbud or double-tap Super, speak, and the words are typed into the

@@ -254,21 +254,24 @@ impl Phrases {
 }
 
 /// `piece` without what follows its last run of talking (`TALKING_RUN` of speech, small gaps
-/// bridged), but for a tick's length. A piece is words or not as a whole and is then read whole, so
-/// a click or a breath that rides on real words (the tap or Enter that ends the yap comes within
-/// the pause that seals it) is read with them, and the model writes "Okay." or "Thank you." for it.
+/// bridged, with `VOICED_FRAMES` voiced in it), but for a tick's length. A piece is words or not as
+/// a whole and is then read whole, so a click, a breath or an earbud's thump that rides on real
+/// words (the tap or Enter that ends the yap comes within the pause that seals it) is read with
+/// them, and the model writes "Okay." or "Thank you." for it. A sound with no pitch, however long
+/// and loud, is not talking here, as it is not words.
 fn trimmed(mut piece: Vec<f32>, frames: &[(f32, bool, bool)]) -> Vec<f32> {
-    let (mut run, mut gap, mut end) = (0, 0, None);
-    for (i, &(_, speech, _)) in frames.iter().enumerate() {
+    let (mut run, mut voiced, mut gap, mut end) = (0, 0, 0, None);
+    for (i, &(_, speech, is_voiced)) in frames.iter().enumerate() {
         if speech {
             (run, gap) = (run + 1, 0);
-            if run >= TALKING_RUN {
+            voiced += usize::from(is_voiced);
+            if run >= TALKING_RUN && voiced >= VOICED_FRAMES {
                 end = Some(i + 1);
             }
         } else {
             gap += 1;
             if gap > RUN_GAP {
-                run = 0;
+                (run, voiced) = (0, 0);
             }
         }
     }
@@ -496,6 +499,26 @@ mod tests {
                     speech[0].len() / MS
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_thump_as_long_as_a_word_but_not_voiced_is_not_read_with_the_last_words() {
+        // An earbud's thump or a hard key press can last 100 ms or more at the level of speech; it
+        // is not at a pitch, so it is not words, and what follows the last words is not read.
+        for thump in [150, 300] {
+            let mut seg = Phrases::default();
+            run(
+                &mut seg,
+                &[room(300), voice(1600), room(300), blow(thump, 0.03)],
+            );
+            let speech = seg.speech();
+            assert_eq!(speech.len(), 1, "{thump} ms thump");
+            assert!(
+                speech[0].len() <= (300 + 1600 + 100 + 20) * MS,
+                "{thump} ms thump: read {} ms",
+                speech[0].len() / MS
+            );
         }
     }
 
