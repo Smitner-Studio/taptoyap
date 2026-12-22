@@ -304,10 +304,7 @@ impl Core {
                 }
             }
             (Command::Toggle, State::Listening) => self.end_yap(State::Idle),
-            (Command::Sent, State::Listening) => {
-                self.sink.sent();
-                self.end_yap(State::Idle);
-            }
+            (Command::Sent, State::Listening) => self.end_yap(State::Idle),
             (Command::Sent, _) => {}
             (Command::Toggle, _) => {} // off: ignored
             (Command::On, State::Off) => self.set(State::Idle),

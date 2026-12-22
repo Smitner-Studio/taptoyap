@@ -8,9 +8,7 @@
 //! work is behind `Desk` (`desk.rs`).
 //!
 //! - One paste per yap: the core hands over the whole text once the yap is over.
-//! - Enter: when Enter ended the yap in the window it began in, Return is pressed after the text,
-//!   in the window the text went to and nowhere else. An Enter pressed in another window is that
-//!   window's own.
+//! - Enter: never pressed, whatever ended the yap. In a terminal it would run words nobody has read.
 //! - Modifiers: a paste waits 250 ms after the last trigger, so a Super still
 //!   held from the double tap cannot turn the paste into Super+Ctrl+V. Release itself cannot be
 //!   read (no keyboard access, by design); the compositor bind fires on release, and the
@@ -21,7 +19,7 @@
 //!   clipboard, with an error and `Paste::Unpasted`.
 //! - Clipboard: the words stay on it after the paste, whether or not the paste landed, so a miss
 //!   is one Ctrl+V away. The clipboard as it was before is not kept or put back.
-//! - Owing: the typist owes the person the text, its Enter and the verdict on its paste until each
+//! - Owing: the typist owes the person the text and the verdict on its paste until each
 //!   is done or given up; `TypingSink::settle` waits for that, so quitting cannot cut a paste
 //!   short.
 
@@ -47,10 +45,6 @@ pub trait Sink: Send {
     /// A yap begins: the focus to guard is the one now, and `typing` is the config as of this
     /// yap (a reload before it is already in).
     fn begin(&mut self, _typing: &TypingConfig) {}
-    /// Enter ended the running yap, just before `end`: the message the text belongs to is sent
-    /// after it, if the Enter was pressed where the yap began (the one that reached the app
-    /// first already sent whatever was in that window).
-    fn sent(&mut self) {}
     /// The yap is over: `text` is all of it, never empty.
     fn end(&mut self, text: &str);
 }
@@ -60,8 +54,31 @@ pub struct StdoutSink;
 
 impl Sink for StdoutSink {
     fn end(&mut self, text: &str) {
-        println!("{text}");
+        println!("{}", plain(text));
     }
+}
+
+/// `text` as one line of visible characters, whichever engine or server wrote it. In a terminal an
+/// Escape can end the paste's own protection and a control key runs what is on the line; a
+/// direction mark or an invisible character makes a line read other than it is. The joiners and
+/// the emoji mark stay: Persian and many emoji are written with them.
+fn plain(text: &str) -> String {
+    let seen: String = text
+        .chars()
+        .filter(|&c| c.is_whitespace() || !(c.is_control() || unseen(c)))
+        .collect();
+    seen.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Unicode's direction marks and the characters it draws as nothing (Default_Ignorable), but for
+/// U+200C, U+200D and U+FE0F.
+fn unseen(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
+        | '\u{180B}'..='\u{180F}' | '\u{200B}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0E}' | '\u{FEFF}' | '\u{FFA0}'
+        | '\u{FFF0}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0000}'..='\u{E0FFF}')
 }
 
 /// A window the compositor reports. `id` never names another window.
@@ -97,13 +114,9 @@ pub trait Desk: Send {
     }
     /// Send Ctrl+V, or Ctrl+Shift+V, to `window` (the id `focused` reported) when known.
     fn paste(&mut self, shift: bool, window: Option<&str>) -> Result<()>;
-    /// Send Return to `window` (the id `focused` reported) when known.
-    fn enter(&mut self, window: Option<&str>) -> Result<()>;
 }
 
 const AFTER_TRIGGER: Duration = Duration::from_millis(250);
-/// How long the app gets to take a paste before the next key (Enter) follows it.
-const SETTLE: Duration = Duration::from_millis(250);
 /// An app can take this long to ask for the clipboard after the paste key; none asked within it
 /// and the paste went nowhere.
 const READ_WITHIN: Duration = Duration::from_secs(2);
@@ -157,16 +170,11 @@ pub struct Typist<D: Desk> {
     landing: Option<Landing>,
     /// The window the yap started in, when the compositor says; `None` when it does not.
     start: Option<Window>,
-    /// Enter ended the yap in the start window: Return follows the text.
-    sent: bool,
     /// The yap's text, until it is pasted.
     text: Option<String>,
-    /// Return is still owed (until pressed or given up), to the window the text went to.
-    enter: bool,
-    enter_in: Option<String>,
-    /// No key before this: the trigger's modifiers, then the settle after the paste.
+    /// No key before this: the trigger's modifiers.
     ready_at: Instant,
-    /// The yap ended at this time; the text, the Enter and the verdict on the paste are still owed.
+    /// The yap ended at this time; the text and the verdict on the paste are still owed.
     ended: Option<Instant>,
 }
 
@@ -187,10 +195,7 @@ impl<D: Desk> Typist<D> {
             waiting: false,
             landing: None,
             start: None,
-            sent: false,
             text: None,
-            enter: false,
-            enter_in: None,
             ready_at: now,
             ended: None,
         }
@@ -218,67 +223,46 @@ impl<D: Desk> Typist<D> {
         self.landing = None;
         self.give_up();
         self.ended = None;
-        self.sent = false;
         self.start = self.desk.focused().filter(|w| !w.id.is_empty());
-    }
-
-    /// Enter ended the yap. It counts only where it was pressed in the start window: the bind is
-    /// global, and an Enter in another window already did its work there.
-    pub fn sent(&mut self) {
-        self.sent = match &self.start {
-            Some(s) => self.desk.focused().is_some_and(|w| w.id == s.id),
-            None => true,
-        };
     }
 
     /// The yap is over and this is all of it.
     pub fn end(&mut self, text: String, now: Instant) {
-        let text = text.trim().to_string();
+        let text = plain(&text);
         if !text.is_empty() {
             self.text = Some(text);
-            self.enter = self.sent;
         }
-        self.sent = false;
         self.ended = Some(now);
     }
 
-    /// Whether anything is still owed: the text, its Enter, the verdict on its paste. Each ends
-    /// within `END_GRACE` plus `READ_WITHIN` of the yap's end.
+    /// Whether anything is still owed: the text or the verdict on its paste. Each ends within
+    /// `END_GRACE` plus `READ_WITHIN` of the yap's end.
     pub fn owes(&self) -> bool {
-        self.text.is_some() || self.enter || self.ended.is_some()
+        self.text.is_some() || self.ended.is_some()
     }
 
     /// Type what can be typed, give up on what waited too long, judge the paste when due.
     pub fn tick(&mut self, now: Instant) {
         self.judge(now);
-        if (self.text.is_some() || self.enter) && now >= self.ready_at {
+        if self.text.is_some() && now >= self.ready_at {
             let cur = self.desk.focused();
-            if self.text.is_some() {
-                // Another window has focus: the text waits for the start window.
-                let away = self.only_start_window
-                    && self
-                        .start
-                        .as_ref()
-                        .is_some_and(|s| cur.as_ref().is_none_or(|w| w.id != s.id));
-                if away && !self.waiting {
-                    self.waiting = true;
-                    let app = self.start.as_ref().map_or("", |s| app_name(&s.class));
-                    (self.paste)(Paste::Waiting(app.into()));
-                }
-                if !away && let Some(text) = self.text.take() {
-                    self.land(text, cur.as_ref(), now);
-                }
-            } else if self.landing.is_none()
+            // Another window has focus: the text waits for the start window.
+            let away = self.only_start_window
                 && self
-                    .enter_in
-                    .as_deref()
-                    .is_none_or(|id| cur.as_ref().is_some_and(|w| w.id == id))
-            {
-                self.press_enter(cur.as_ref());
+                    .start
+                    .as_ref()
+                    .is_some_and(|s| cur.as_ref().is_none_or(|w| w.id != s.id));
+            if away && !self.waiting {
+                self.waiting = true;
+                let app = self.start.as_ref().map_or("", |s| app_name(&s.class));
+                (self.paste)(Paste::Waiting(app.into()));
+            }
+            if !away && let Some(text) = self.text.take() {
+                self.land(text, cur.as_ref(), now);
             }
         }
         let Some(ended) = self.ended else { return };
-        if self.text.is_some() || self.enter {
+        if self.text.is_some() {
             if now >= ended + END_GRACE {
                 self.give_up();
             }
@@ -288,8 +272,8 @@ impl<D: Desk> Typist<D> {
     }
 
     /// A paste is taken in when a program reads the text after the key went out. None within
-    /// `READ_WITHIN` and the pop-up says it went nowhere, with the Problem cue; no Enter follows.
-    /// The words are on the clipboard either way.
+    /// `READ_WITHIN` and the pop-up says it went nowhere, with the Problem cue. The words are on
+    /// the clipboard either way.
     fn judge(&mut self, now: Instant) {
         let Some((before, at)) = self.landing.as_ref().map(|l| (l.before, l.at)) else {
             return;
@@ -308,7 +292,6 @@ impl<D: Desk> Typist<D> {
                 READ_WITHIN.as_millis()
             );
             (self.report)("typing: the paste went nowhere; the words wait on the clipboard".into());
-            self.enter = false;
             self.rescue(&l.text);
             (self.paste)(Paste::Unpasted);
         }
@@ -335,23 +318,13 @@ impl<D: Desk> Typist<D> {
                     before,
                     at: now,
                 });
-                self.enter_in = cur.map(|w| w.id.clone());
-                self.ready_at = self.ready_at.max(now + SETTLE);
             }
             Err(e) => {
                 (self.report)(format!("typing: {e}"));
-                self.enter = false; // nothing was typed: sending the message would send nothing
                 self.rescue(&text);
                 self.waiting = false;
                 (self.paste)(Paste::Unpasted);
             }
-        }
-    }
-
-    fn press_enter(&mut self, cur: Option<&Window>) {
-        self.enter = false;
-        if let Err(e) = self.desk.enter(cur.map(|w| w.id.as_str())) {
-            (self.report)(format!("typing: {e}"));
         }
     }
 
@@ -363,10 +336,8 @@ impl<D: Desk> Typist<D> {
         }
     }
 
-    /// Text that never found its window goes to the clipboard, with an error, and its Enter is
-    /// dropped: Enter is never pressed in another window.
+    /// Text that never found its window goes to the clipboard, with an error.
     fn give_up(&mut self) {
-        self.enter = false;
         if let Some(text) = self.text.take() {
             (self.report)("typing: these words did not land; they wait on the clipboard".into());
             self.rescue(&text);
@@ -379,7 +350,6 @@ impl<D: Desk> Typist<D> {
 enum Msg {
     Triggered(Instant),
     Begin(TypingConfig),
-    Sent,
     End {
         text: String,
         at: Instant,
@@ -441,7 +411,6 @@ impl TypingSink {
                         typist.apply(&c);
                         typist.begin();
                     }
-                    Ok(Msg::Sent) => typist.sent(),
                     Ok(Msg::End { text, at }) => typist.end(text, at),
                     Ok(Msg::Settle(answer)) => waiting.push(answer),
                     Err(RecvTimeoutError::Timeout) => {}
@@ -488,10 +457,6 @@ impl Sink for TypingSink {
         let _ = self.tx.send(Msg::Begin(typing.clone()));
     }
 
-    fn sent(&mut self) {
-        let _ = self.tx.send(Msg::Sent);
-    }
-
     fn end(&mut self, text: &str) {
         let _ = self.tx.send(Msg::End {
             text: text.to_string(),
@@ -509,11 +474,9 @@ mod tests {
     struct World {
         focus: Option<Window>,
         clipboard: Option<String>,
-        /// What the focused app received, in order: pasted text, and `<Return>` for Enter.
+        /// What the focused app received, in order.
         typed: Vec<String>,
         keys: Vec<bool>,
-        /// The window each Enter was sent to.
-        entered_in: Vec<Option<String>>,
         sensitive: bool,
         reports: Vec<String>,
         /// What the typist told the pop-up.
@@ -571,12 +534,6 @@ mod tests {
         fn reads(&mut self) -> Option<u32> {
             self.0.lock().unwrap().reads
         }
-        fn enter(&mut self, window: Option<&str>) -> Result<()> {
-            let mut w = self.0.lock().unwrap();
-            w.typed.push("<Return>".into());
-            w.entered_in.push(window.map(String::from));
-            Ok(())
-        }
     }
 
     fn typist(fake: &Fake, cfg: TypingConfig, t0: Instant) -> Typist<Fake> {
@@ -626,6 +583,46 @@ mod tests {
             "a paste that landed (or only looked it) is one Ctrl+V away"
         );
         assert!(w.reports.is_empty());
+    }
+
+    #[test]
+    fn no_control_or_unseen_character_reaches_the_paste() {
+        let pasted = |text: &str| {
+            let (fake, t0) = (Fake::default(), Instant::now());
+            fake.0.lock().unwrap().focus = win("t", "foot");
+            let mut t = typist(&fake, TypingConfig::default(), t0);
+            t.begin();
+            t.end(text.into(), t0);
+            t.tick(t0);
+            t.tick(ms(t0, 2_100));
+            assert!(!t.owes());
+            fake.0.lock().unwrap().typed.join("|")
+        };
+        assert_eq!(
+            pasted("a\u{1b}[201~b\u{f}c\u{3}\u{8}\u{7f}\u{9b}d"),
+            "a[201~bcd"
+        );
+        assert_eq!(
+            pasted("one\r\ntwo\tthree\u{2028}four\u{85}five"),
+            "one two three four five"
+        );
+        assert_eq!(
+            pasted("a\u{202e}b\u{2066}c\u{200b}d\u{feff}e\u{e0041}f"),
+            "abcdef"
+        );
+        assert_eq!(
+            pasted("\u{1b}\u{200b}"),
+            "",
+            "nothing visible is nothing to paste"
+        );
+        for kept in [
+            "Schöne Grüße, 50 € (a|b);",
+            "👩\u{200d}💻 ❤\u{fe0f}",
+            "می\u{200c}خواهم",
+            "日本語",
+        ] {
+            assert_eq!(pasted(kept), kept);
+        }
     }
 
     #[test]
@@ -777,7 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn text_that_never_finds_its_window_ends_on_the_clipboard_without_its_enter() {
+    fn text_that_never_finds_its_window_ends_on_the_clipboard() {
         let (fake, t0) = (Fake::default(), Instant::now());
         {
             let mut w = fake.0.lock().unwrap();
@@ -787,12 +784,11 @@ mod tests {
         let mut t = typist(&fake, TypingConfig::default(), t0);
         t.begin();
         fake.0.lock().unwrap().focus = win("b", "foot");
-        t.sent();
         t.end("lost words".into(), t0);
         t.tick(ms(t0, 9_000));
         assert!(fake.0.lock().unwrap().reports.is_empty());
         t.tick(ms(t0, 10_000));
-        // The window comes back too late: nothing is typed and no Enter is pressed.
+        // The window comes back too late: nothing is typed.
         fake.0.lock().unwrap().focus = win("a", "firefox");
         t.tick(ms(t0, 11_000));
         let w = fake.0.lock().unwrap();
@@ -817,22 +813,19 @@ mod tests {
         }
         let mut t = typist(&fake, TypingConfig::default(), t0);
         t.begin();
-        t.sent();
         t.end("into the void".into(), t0);
         t.tick(ms(t0, 0));
         t.tick(ms(t0, 400));
         {
             let w = fake.0.lock().unwrap();
             assert!(w.reports.is_empty(), "still within the time an app gets");
-            assert!(!w.typed.contains(&"<Return>".to_string()));
         }
         t.tick(ms(t0, 900));
         t.tick(ms(t0, 2_000));
         let w = fake.0.lock().unwrap();
-        // Kept for the person, not marked sensitive, no Enter.
+        // Kept for the person, not marked sensitive.
         assert_eq!(w.clipboard, Some(held("into the void")));
         assert!(!w.sensitive);
-        assert!(!w.typed.contains(&"<Return>".to_string()));
         assert_eq!(w.reports.len(), 1);
         assert_eq!(w.pastes, [Paste::Unpasted]);
         drop(w);
@@ -852,12 +845,10 @@ mod tests {
         }
         let mut t = typist(&fake, TypingConfig::default(), t0);
         t.begin();
-        t.sent();
         t.end("to the desktop".into(), t0);
         t.tick(ms(t0, 0));
         t.tick(ms(t0, 2_000));
         let w = fake.0.lock().unwrap();
-        assert!(!w.typed.contains(&"<Return>".to_string()));
         assert_eq!(w.clipboard, Some(held("to the desktop")));
         assert_eq!(w.reports.len(), 1);
         assert_eq!(w.pastes, [Paste::Unpasted]);
@@ -866,7 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn a_paste_the_app_reads_leaves_the_words_on_the_clipboard_and_presses_enter() {
+    fn a_paste_the_app_reads_leaves_the_words_on_the_clipboard() {
         let (fake, t0) = (Fake::default(), Instant::now());
         {
             let mut w = fake.0.lock().unwrap();
@@ -877,13 +868,12 @@ mod tests {
         }
         let mut t = typist(&fake, TypingConfig::default(), t0);
         t.begin();
-        t.sent();
         t.end("taken".into(), t0);
         for at in [0, 300, 2_100] {
             t.tick(ms(t0, at));
         }
         let w = fake.0.lock().unwrap();
-        assert_eq!(w.typed, ["taken", "<Return>"]);
+        assert_eq!(w.typed, ["taken"]);
         assert_eq!(
             w.clipboard,
             Some(held("taken")),
@@ -891,54 +881,6 @@ mod tests {
         );
         assert!(w.reports.is_empty());
         assert!(w.pastes.is_empty());
-    }
-
-    #[test]
-    fn enter_follows_the_text_in_the_start_window() {
-        let (fake, t0) = (Fake::default(), Instant::now());
-        {
-            let mut w = fake.0.lock().unwrap();
-            w.focus = win("a", "firefox");
-            w.clipboard = Some(held("mine"));
-        }
-        let mut t = typist(&fake, TypingConfig::default(), t0);
-        t.begin();
-        t.sent();
-        t.end("send this".into(), t0);
-        t.tick(ms(t0, 0));
-        t.tick(ms(t0, 100)); // the app is still taking the paste
-        assert_eq!(fake.0.lock().unwrap().typed, ["send this"]);
-        t.tick(ms(t0, 250));
-        t.tick(ms(t0, 2_100));
-        let w = fake.0.lock().unwrap();
-        assert_eq!(w.typed, ["send this", "<Return>"]);
-        assert_eq!(w.entered_in, [Some("a".to_string())]);
-        assert_eq!(w.clipboard, Some(held("send this")));
-        assert!(w.reports.is_empty());
-    }
-
-    #[test]
-    fn return_goes_only_to_the_window_the_paste_went_to_guard_or_not() {
-        for only_start_window in [true, false] {
-            let (fake, t0) = (Fake::default(), Instant::now());
-            fake.0.lock().unwrap().focus = win("a", "firefox");
-            let cfg = TypingConfig {
-                only_start_window,
-                ..TypingConfig::default()
-            };
-            let mut t = typist(&fake, cfg, t0);
-            t.begin();
-            t.sent();
-            t.end("send this".into(), t0);
-            t.tick(ms(t0, 0));
-            fake.0.lock().unwrap().focus = win("b", "foot"); // focus moves after the paste
-            t.tick(ms(t0, 300));
-            t.tick(ms(t0, 10_000));
-            assert_eq!(fake.0.lock().unwrap().typed, ["send this"]);
-            fake.0.lock().unwrap().focus = win("a", "firefox");
-            t.tick(ms(t0, 11_000));
-            assert_eq!(fake.0.lock().unwrap().typed, ["send this"]);
-        }
     }
 
     #[test]
@@ -986,23 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn an_enter_pressed_in_another_window_is_not_ours() {
-        let (fake, t0) = (Fake::default(), Instant::now());
-        fake.0.lock().unwrap().focus = win("a", "firefox");
-        let mut t = typist(&fake, TypingConfig::default(), t0);
-        t.begin();
-        fake.0.lock().unwrap().focus = win("b", "foot");
-        t.sent(); // Enter was pressed in b, while the yap began in a
-        fake.0.lock().unwrap().focus = win("a", "firefox");
-        t.end("hello".into(), t0);
-        t.tick(ms(t0, 0));
-        t.tick(ms(t0, 2_100));
-        assert_eq!(fake.0.lock().unwrap().typed, ["hello"]);
-        assert!(!t.owes());
-    }
-
-    #[test]
-    fn a_failed_paste_presses_no_return_and_keeps_the_words_on_the_clipboard() {
+    fn a_failed_paste_keeps_the_words_on_the_clipboard() {
         let (fake, t0) = (Fake::default(), Instant::now());
         {
             let mut w = fake.0.lock().unwrap();
@@ -1011,7 +937,6 @@ mod tests {
         }
         let mut t = typist(&fake, TypingConfig::default(), t0);
         t.begin();
-        t.sent();
         t.end("send this".into(), t0);
         t.tick(ms(t0, 0));
         t.tick(ms(t0, 900));

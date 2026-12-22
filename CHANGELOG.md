@@ -18,6 +18,16 @@ advisory-db`, then `task lint`).
 
 ### Removed
 
+## [0.1.2] - 2026-12-22
+
+**Two security fixes. If you use 0.1.0 or 0.1.1, update.** On NixOS: `nix flake update taptoyap`
+in your configuration, then switch. Your config and your words stay as they are.
+
+### Security
+
+- **Enter no longer runs what was heard**: if you ended a yap by pressing Enter, the app pasted the words and then pressed Enter itself. In a terminal, the shell ran them at once, before you had read them, and they could be misheard, or said by somebody else in the room or on a television. This affects everybody who ends yaps with Enter, on 0.1.0 and 0.1.1. Enter still ends the yap, but the app now never presses it: the words wait in the window until you press Enter yourself, so a chat message needs that second Enter too. Until you have updated, end a yap in a terminal with a tap or by going quiet, never with Enter.
+- **Hidden characters no longer reach the window**: text that came from a server was pasted with any control characters it held. A server, or somebody on the network between you and it (the connection is not encrypted), could use them to make some terminals run a command as the words arrived, without any Enter. This affects you only if you set a server of your own, to read your yaps or to tidy them; with neither, which is the default, it does not. Every text is now one line of visible characters before it is pasted, and what `taptoyap listen` prints is too. Until you have updated, do not yap into a terminal with a server set.
+
 ## [0.1.1] - 2026-12-21
 
 ### Added

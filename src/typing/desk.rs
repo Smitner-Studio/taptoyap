@@ -243,13 +243,6 @@ impl Desk for WaylandDesk {
         cmd.args(["-m", "ctrl"]);
         wtype(&mut cmd)
     }
-
-    fn enter(&mut self, window: Option<&str>) -> Result<()> {
-        if let Some(sent) = hypr_send("", "Return", window) {
-            return sent;
-        }
-        wtype(Command::new("wtype").args(["-k", "Return"]))
-    }
 }
 
 /// Watch `read` in steps of 10 ms (`wait` passes each) until it has held still for `quiet`, or
@@ -331,11 +324,6 @@ mod tests {
         let lua = hypr_chord("CTRL SHIFT", "V", "1f3a").unwrap();
         assert!(lua.contains(r#"mods = "CTRL SHIFT", key = "V", window = "stableid:1f3a""#));
         assert!(lua.contains(r#"w.stable_id ~= "1f3a""#));
-        assert!(
-            hypr_chord("", "Return", "1f3a")
-                .unwrap()
-                .contains(r#"mods = "", key = "Return""#)
-        );
         for bad in ["", "0x55", r#"1"); os.exit() --"#, "12345678901234567"] {
             assert_eq!(hypr_chord("CTRL", "V", bad), None, "{bad:?}");
         }

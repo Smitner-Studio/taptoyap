@@ -30,7 +30,7 @@ pub enum Command {
     Settings,
     /// The tray's Settings item: show the panel, or close it when it is open.
     SettingsToggle,
-    /// Enter was just pressed in the focused app: a yap ends, its message is sent.
+    /// Enter was just pressed in the focused app: a yap ends.
     Sent,
     /// Left Super went down or up, stamped in ms since boot by the client process's start time:
     /// the core applies the double-tap rule (`trigger::tap`).

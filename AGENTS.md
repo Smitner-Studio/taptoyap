@@ -117,7 +117,7 @@ asked for, and fails open on a bad status, a bad body, an unfinished answer, a t
 port), the guard's, the key test of `endpoint/` and the words tests (bad lines, the cap, the parser against `words.schema.json`), all against a one-shot stub
 server.
 
-**`typing/`** owns where the yap's text goes. Its seam is `Sink` (`triggered`, `begin`, `sent`,
+**`typing/`** owns where the yap's text goes. Its seam is `Sink` (`triggered`, `begin`,
 `end`), called by the core's thread with the whole yap once it is over. `TypingSink` is the app's
 sink: one worker thread that owns a `Typist` (a state machine driven by the time passed in) over
 a `Desk` (compositor, clipboard, virtual keyboard); `settle` waits until it owes nothing. If the
@@ -191,9 +191,9 @@ Off is not persisted: the app starts on.
 Unix socket `$XDG_RUNTIME_DIR/taptoyap.sock`, one line each way (see `control.rs`). Request
 `toggle`; reply `ok state=listening elapsed_ms=0 engine=stub words=0 skipped=0` or `err <message>`. Clients are
 short-lived runs, compositor binds and scripts. `toggle` while off is ignored (`state=off`).
-`sent` (a compositor bind on Enter runs it) ends a running yap the way a tap does, and the
-typist presses Enter after the text (the bind does not consume the key, so the app got one Enter
-first, on whatever the field held); idle or off it does nothing. With no instance running,
+`sent` (a compositor bind on Enter runs it) ends a running yap the way a tap does (the bind does
+not consume the key, so the app got that Enter first, on whatever the field held); idle or off it
+does nothing. With no instance running,
 `taptoyap sent` exits 0 silently.
 `settings` makes the core publish `Event::Settings`, which the pop-up answers by showing the settings panel (one already open stays open); the tray's Settings item posts `settings toggle`, which also closes an open panel. `taptoyap open` is the launcher's verb (`share/applications/taptoyap.desktop`): it sends `settings` to a running instance, else starts the `taptoyap.service` user service when that unit exists, else `taptoyap run` detached.
 `tap down` and `tap up` (binds on Super's press and release) hold the double-tap rule in the core
@@ -222,8 +222,8 @@ never reads stdin), always through the transcriber's `finish`, so what was said 
 With no yap and no fade nothing in the process runs on a clock of its own. The pop-up's thread blocks
 on one inbox (the core's events, the tray's Settings and Quit items) and ticks a frame at a time only
 while a yap shows or a fade runs; the settings stage ticks only while it moves; the core waits for a
-message unless a yap runs (the stall check); the typist waits for a message unless it owes text, an
-Enter or the clipboard. What still wakes is the trigger reader (a 200 ms tick and a 1 s rescan, on
+message unless a yap runs (the stall check); the typist waits for a message unless it owes text or
+the clipboard. What still wakes is the trigger reader (a 200 ms tick and a 1 s rescan, on
 purpose). The pointer is asked off the UI thread, and for the focused monitor once per yap.
 
 Measured on a sandbox with headless sway, software Vulkan (lavapipe), the stub engine and the Full
@@ -310,19 +310,17 @@ from the package's PATH). A yap that heard nothing hands over nothing.
   `wtype`. Nothing is pasted until 250 ms after the last control command (the compositor bind
   fires on release and the command follows at once), so a Super still held cannot become
   Super+Ctrl+V.
-- **Enter**: when Enter ended the yap and was pressed in the start window (the bind is global; an
-  Enter in another window did its work there), Return follows the paste by 250 ms (the app is done
-  taking it), sent the same way to the window the paste went to. It is dropped, never pressed
-  elsewhere, when the text did not land. A yap with no words presses nothing: the Enter the bind did not consume has
-  already reached the app.
+- **Enter** is never pressed, whatever ended the yap: in a terminal it would run words nobody has read.
+- **Plain text** (`plain`): every text, from any engine or server, is one line without control characters,
+  direction marks and invisible characters by the time it is pasted or printed.
 - **Start window** (`typing.only_start_window`): on Hyprland and Sway the window focused at yap
-  start is remembered; the text and the Enter wait while another has focus and go when it
+  start is remembered; the text waits while another has focus and goes when it
   returns. While it waits the pop-up stays up and says so (`Event::Paste`, `Waiting`, naming the app by the last part of its window class); text still waiting 10 s after the yap ended goes to the clipboard with an error (the Problem cue) and the pop-up says "Not pasted: it's on your clipboard" for a few seconds.
   Elsewhere (no compositor answer) whatever has focus gets it.
 - **Did it land** (`typing/serve.rs`): on a compositor with data-control (Hyprland, Sway and the
   other wlroots desks) the yap's text is offered by this process, not `wl-copy`, so it counts the
   reads (`Desk::offer`, `Desk::reads`). A read after the paste key went out is a program taking
-  the paste; none within 2 s means it went nowhere: no Enter follows, the Problem cue plays and
+  the paste; none within 2 s means it went nowhere: the Problem cue plays and
   the pop-up says so, in red with the figure shocked. History tools skip the offer (the password
   hint), so their reads do not pass for a paste, and a desk that cannot count (`reads` is
   `None`, GNOME) takes every paste as landed, as before. A read proves a program took the

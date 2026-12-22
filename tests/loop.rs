@@ -19,9 +19,6 @@ use taptoyap::typing::Sink;
 struct Collect(Arc<Mutex<Vec<String>>>);
 
 impl Sink for Collect {
-    fn sent(&mut self) {
-        self.0.lock().unwrap().push("<sent>".into());
-    }
     fn end(&mut self, text: &str) {
         self.0.lock().unwrap().push(format!("<end:{text}>"));
     }
@@ -246,7 +243,7 @@ fn quiet_ends_the_yap() {
 }
 
 #[test]
-fn enter_ends_the_yap_and_the_text_goes_out_with_it() {
+fn enter_ends_the_yap_and_only_the_text_goes_out() {
     let (handle, events, sink, _) = start(&text(""), 1000);
     // No yap running: Enter does nothing.
     assert!(matches!(handle.send(Command::Sent), Reply::Ok(s) if s.state == State::Idle));
@@ -255,9 +252,8 @@ fn enter_ends_the_yap_and_the_text_goes_out_with_it() {
     wait_for(&events, |e| matches!(e, Event::Words(_)));
     assert_eq!(state_of(handle.send(Command::Sent)), State::Idle);
     let typed = sink.0.lock().unwrap().clone();
-    assert_eq!(typed.len(), 2, "{typed:?}");
-    assert_eq!(typed[0], "<sent>");
-    assert!(typed[1].starts_with("<end:word1 word2"), "{typed:?}");
+    assert_eq!(typed.len(), 1, "{typed:?}");
+    assert!(typed[0].starts_with("<end:word1 word2"), "{typed:?}");
 }
 
 #[test]
