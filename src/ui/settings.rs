@@ -24,9 +24,11 @@ use crate::persona::{PITCHES, Persona, YAWS};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Div, Entity, FocusHandle, FontWeight, Image,
     ImageFormat, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
-    Render, SharedString, Styled, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, deferred, div, img, layer_shell::*, point, prelude::*, px, size,
+    Render, SharedString, Styled, WeakEntity, Window, WindowBounds, WindowOptions, deferred, div,
+    img, point, prelude::*, px, size,
 };
+#[cfg(target_os = "linux")]
+use gpui::{WindowBackgroundAppearance, layer_shell::*};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
@@ -161,11 +163,32 @@ const SIDE_W: f32 = 2. * COLUMN + 8. * UNIT - STAGE_W - 8. * UNIT;
 const BAR_ROOM: f32 = 150.;
 /// The least the panel shrinks to, however short the screen: one section and the title.
 const MIN_H: f32 = 240.;
+#[cfg(target_os = "linux")]
 const GAP: f32 = 12.;
 /// The kit pads a client-drawn window by 20 px for a shadow and frames it with 1 px. The padding
 /// lies past the size the compositor configures, on every side, so the surface is the panel plus
 /// the frame line, and the margin from the corner makes up the padding that overhangs it.
 const PAD: f32 = 20.;
+
+/// What the trigger section says under its switches.
+const TRIGGERS: &str = if cfg!(target_os = "macos") {
+    "Either starts a yap, and one more tap ends it. The earbud tap works with a Bluetooth earbud while no other app plays; the keyboard's play key then does the same."
+} else {
+    "Earbud: one tap starts a yap, the next stops it."
+};
+
+/// What the voice section says under the microphone.
+const MICROPHONE: &str = if cfg!(target_os = "macos") {
+    "The default microphone follows your system. With the earbud tap on it is the Mac's own, not the earbud's: an open earbud microphone makes a tap Apple's mute."
+} else {
+    "The default microphone follows your system."
+};
+
+const DOUBLE_TAP: &str = if cfg!(target_os = "macos") {
+    "Double-tap Command"
+} else {
+    "Double-tap Super"
+};
 
 /// Open the settings panel. One already open is closed when `toggle` (the tray's Settings item)
 /// and left open otherwise (`taptoyap open`).
@@ -177,11 +200,16 @@ pub fn open(
     toggle: bool,
     cx: &mut App,
 ) {
+    // The app is in the background there, and its windows open behind the active app's.
+    #[cfg(target_os = "macos")]
+    cx.activate(true);
     let open = slot.borrow().clone();
     if let Some((window, view)) = open {
         let shown = cx.update_window(window, |_, window, cx| {
             if toggle {
                 let _ = view.update(cx, |view, cx| view.close(window, cx));
+            } else if cfg!(target_os = "macos") {
+                window.activate_window();
             }
         });
         if shown.is_ok() {
@@ -200,20 +228,27 @@ pub fn open(
     // As tall as its content, or as the screen leaves room for: then the sections scroll inside it.
     // GPUI knows no display height on Wayland (`primary_display` is `None`), so the compositor is
     // asked; without an answer the panel keeps its full height.
-    let height =
-        pointer::focused_height().map_or(PANEL_H, |h| PANEL_H.min(h - BAR_ROOM).max(MIN_H));
+    let screen = pointer::focused_height().or_else(|| {
+        let display = cx.primary_display()?;
+        Some(display.bounds().size.height.as_f32())
+    });
+    let height = screen.map_or(PANEL_H, |h| PANEL_H.min(h - BAR_ROOM).max(MIN_H));
     let panel = size(px(PANEL_W), px(height));
     // A floating panel in the screen's bottom right corner, just above the bar whose tray the
     // Settings item came from.
+    // An ordinary window (GNOME) is asked for with the kit's padding inside its size.
+    #[cfg(target_os = "linux")]
+    let frame = px(if super::overlay() { 2. } else { 2. + 2. * PAD });
+    #[cfg(target_os = "linux")]
     let options = WindowOptions {
         titlebar: None,
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(0.), px(0.)),
-            size: size(panel.width + px(2.), panel.height + px(2.)),
+            size: size(panel.width + frame, panel.height + frame),
         })),
         window_background: WindowBackgroundAppearance::Transparent,
         app_id: Some("taptoyap-settings".to_string()),
-        kind: WindowKind::LayerShell(LayerShellOptions {
+        kind: super::kind(LayerShellOptions {
             namespace: "taptoyap-settings".to_string(),
             layer: Layer::Top,
             anchor: Anchor::BOTTOM | Anchor::RIGHT,
@@ -221,6 +256,18 @@ pub fn open(
             keyboard_interactivity: KeyboardInteractivity::OnDemand,
             ..Default::default()
         }),
+        ..Default::default()
+    };
+    // macOS has no layer shell: an ordinary window in the middle of the screen, which stays until
+    // it is closed.
+    #[cfg(target_os = "macos")]
+    let options = WindowOptions {
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some("Tap to Yap".into()),
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, panel, cx))),
+        is_resizable: false,
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
@@ -235,6 +282,12 @@ pub fn open(
             size: panel,
         }]));
         let view = cx.new(|cx| SettingsView::new(cfg, path, handle, state, window, cx));
+        // The title bar's close button goes the way Done does: what is still typed is applied.
+        #[cfg(target_os = "macos")]
+        window.on_window_should_close(cx, {
+            let view = view.downgrade();
+            move |window, cx| view.update(cx, |view, cx| view.close(window, cx)).is_err()
+        });
         *slot.borrow_mut() = Some((window.window_handle(), view.downgrade()));
         view
     })
@@ -260,6 +313,13 @@ pub fn watched(slot: &Slot, event: &Event, now: Instant, cx: &mut App) {
     let _ = cx.update_window(window, |_, _, cx| {
         let _ = view.update(cx, |view, cx| view.watched(event, now, cx));
     });
+}
+
+/// Whether an open panel's "Hear me" has asked for the microphone.
+#[cfg(target_os = "macos")]
+pub fn hearing(slot: &Slot, cx: &App) -> bool {
+    let view = slot.borrow().as_ref().and_then(|(_, view)| view.upgrade());
+    view.is_some_and(|view| view.read(cx).hearing)
 }
 
 /// Why "Hear me" cannot open the microphone while the core is in `state`.
@@ -464,13 +524,14 @@ impl SettingsView {
             ticking: false,
             grip: Grip::default(),
         };
-        // Like any passing window, it goes when the reader goes elsewhere. Its own dropdown lists
-        // and text boxes are drawn inside it, so they never take the keyboard away.
+        // Like any passing window, it goes when the reader goes elsewhere (not on macOS, where it
+        // is an ordinary window). Its own dropdown lists and text boxes are drawn inside it, so
+        // they never take the keyboard away.
         cx.observe_window_activation(window, |this, window, cx| {
             let now = Instant::now();
             if window.is_window_active() {
                 this.grip.gained(now);
-            } else if this.grip.lost(now) {
+            } else if this.grip.lost(now) && cfg!(target_os = "linux") {
                 this.close(window, cx);
             }
         })
@@ -562,6 +623,9 @@ impl SettingsView {
         self.listen(false, cx);
         commit(&self.model, &self.boxes, cx);
         window.remove_window();
+        // The app the person came from gets the keyboard back; macOS leaves it with this one.
+        #[cfg(target_os = "macos")]
+        cx.hide();
     }
 
     /// Ask the tidy-up server for its models when the address or the key file is new. It runs off
@@ -771,24 +835,33 @@ impl SettingsView {
     }
 
     fn engine(&self, cx: &mut Context<Self>) -> Div {
-        let mut engines = vec![
-            ("Whisper, on this computer", EngineKind::Whisper),
-            ("Parakeet, on this computer", EngineKind::Parakeet),
-        ];
+        let cfg = &self.model.read(cx).cfg;
+        let now = cfg.engine.name;
+        let mut engines = vec![("Whisper, on this computer".to_string(), EngineKind::Whisper)];
+        // The Mac app carries Whisper's model alone, and does not start without the one it is told
+        // to use.
+        if cfg!(target_os = "linux") || now == EngineKind::Parakeet {
+            engines.push((
+                "Parakeet, on this computer".to_string(),
+                EngineKind::Parakeet,
+            ));
+        }
         // A file that names another engine says so instead of passing for Whisper.
-        let now = self.model.read(cx).cfg.engine.name;
         match now {
-            EngineKind::Endpoint => engines.push(("A server", EngineKind::Endpoint)),
-            EngineKind::Stub => engines.push(("Canned test words", EngineKind::Stub)),
+            EngineKind::Endpoint => {
+                let host = cfg.voice_goes_to().unwrap_or("a server");
+                engines.push((format!("Voice goes to {host}"), now));
+            }
+            EngineKind::Stub => engines.push(("Canned test words".to_string(), now)),
             _ => {}
         }
         let current = engines
             .iter()
             .find(|(_, k)| *k == now)
-            .map_or("", |(l, _)| l);
+            .map_or(String::new(), |(l, _)| l.clone());
         let choices = engines
-            .iter()
-            .map(|&(label, kind)| Choice {
+            .into_iter()
+            .map(|(label, kind)| Choice {
                 label: label.into(),
                 face: None,
                 act: set(move |c| c.engine.name = kind),
@@ -1059,7 +1132,9 @@ impl SettingsView {
         }
         let note = match &self.models {
             Models::Idle => {
-                "If it fails, your words stay as heard. Only this address is contacted.".into()
+                "If it fails, your words stay as heard. Only this address is contacted, and not \
+                 encrypted: others on the network between can read it."
+                    .into()
             }
             Models::Reading => "Reading the model list…".to_string(),
             Models::Listed(ids) => {
@@ -1211,20 +1286,17 @@ impl Render for SettingsView {
                     ))
                     .child(self.flag(
                         "super",
-                        "Double-tap Super",
+                        DOUBLE_TAP,
                         |c| c.trigger.super_double_tap,
                         |c, on| c.trigger.super_double_tap = on,
                         cx,
                     ))
-                    .child(helper(
-                        "Earbud: one tap starts a yap, the next stops it.",
-                        cx,
-                    )),
+                    .child(helper(TRIGGERS, cx)),
             )
             .child(
                 section("Voice", cx)
                     .child(self.microphone(cx))
-                    .child(helper("The default microphone follows your system.", cx))
+                    .child(helper(MICROPHONE, cx))
                     .child(self.engine(cx))
                     .child(self.quiet(cx)),
             );
@@ -1237,7 +1309,11 @@ impl Render for SettingsView {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
+                // There is no menu to give the window its usual Command+W.
+                let shut = event.keystroke.key == "w" && event.keystroke.modifiers.platform;
+                if cfg!(target_os = "macos") && shut {
+                    this.close(window, cx);
+                } else if event.keystroke.key == "escape" {
                     match this.open.take() {
                         Some(_) => cx.notify(),
                         None => this.close(window, cx),

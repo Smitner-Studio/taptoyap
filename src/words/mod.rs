@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 /// The file's name, in the directory of `config.toml`.
 pub const FILE: &str = "words.jsonl";
 
-/// How many terms the speech model is told. Whisper's prompt window is 224 tokens and it keeps the
-/// end of a longer prompt, so an uncapped list would silently lose its first terms; 60 terms of a
-/// few tokens each fit. The first 60 in file order are told, so the person orders them by need.
+/// How many terms the speech model is told. Whisper keeps the last 223 tokens of a longer prompt;
+/// sixty everyday names and tools came to 225, so the cap does not make the prompt fit, and
+/// `prompt` puts the terms the person ordered first where the cut reaches last.
 pub const PROMPT_TERMS: usize = 60;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -134,13 +134,17 @@ pub fn migrate(path: &Path, old: &toml::Value) -> crate::Result<usize> {
 }
 
 /// The terms as a sentence for a speech model to expect, the first `PROMPT_TERMS` in file order: a
-/// bare comma-joined vocabulary came back without punctuation and once lost a phrase.
+/// bare comma-joined vocabulary came back without punctuation and once lost a phrase. They are
+/// written last first: a prompt too long for the model is cut at its start (Whisper keeps its last
+/// 223 tokens, and sixty terms of a few tokens each can pass that), so the first terms of the
+/// file, the most needed, are the last to go.
 pub fn prompt(words: &[Word]) -> Option<String> {
-    let terms: Vec<_> = words
+    let mut terms: Vec<_> = words
         .iter()
         .take(PROMPT_TERMS)
         .map(|w| w.term.as_str())
         .collect();
+    terms.reverse();
     (!terms.is_empty()).then(|| format!("Names used: {}.", terms.join(", ")))
 }
 
@@ -338,8 +342,12 @@ mod tests {
             .map(|i| Word::new(&format!("w{i}")))
             .collect();
         let p = prompt(&many).unwrap();
-        assert!(p.contains("w0, w1,") && p.contains(&format!("w{}.", PROMPT_TERMS - 1)));
+        assert!(p.contains(&format!("w{}, ", PROMPT_TERMS - 1)) && p.contains("w1, w0."));
         assert!(!p.contains(&format!("w{PROMPT_TERMS}")));
+        // A model keeps the end of a prompt too long for it (Whisper its last 223 tokens), so
+        // the first terms of the file, the most needed, are the end and the last to go.
+        let kept = &p[p.len() - 12..];
+        assert!(kept.ends_with("w2, w1, w0."), "{kept:?}");
         assert_eq!(prompt(&[]), None);
         let mut w = Word::new("Smitner");
         assert_eq!(spelled(&w), "Smitner");

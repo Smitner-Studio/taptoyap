@@ -15,10 +15,12 @@ use crate::config::{Config, PopupStyle};
 use crate::core::Handle;
 use crate::event::{Event, Paste, State};
 use crate::persona::Persona;
-use gpui::{
-    AnyWindowHandle, App, Bounds, Context, QuitMode, Size, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, layer_shell::*, point, prelude::*, px,
-};
+#[cfg(target_os = "macos")]
+use gpui::WindowKind;
+#[cfg(target_os = "linux")]
+use gpui::layer_shell::*;
+use gpui::{AnyWindowHandle, App, Context, QuitMode, Window, prelude::*};
+use gpui::{Bounds, Size, WindowBackgroundAppearance, WindowBounds, WindowOptions, point, px};
 use gpui_platform::application;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -33,8 +35,15 @@ pub(super) const FRAME: Duration = Duration::from_millis(33);
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// How long the pop-up stays to say the words were not pasted.
 const UNPASTED_SHOWN: Duration = Duration::from_secs(4);
+/// How long the card outlasts a yap whose words are being pasted: a beat more than the paste
+/// waits for the trigger's key to be up.
+const PASTING: Duration = Duration::from_millis(350);
 /// The gap between the pop-up and the bottom of the screen; the pointer is judged from its centre.
+#[cfg(target_os = "linux")]
 pub(super) const BOTTOM_MARGIN: f32 = 48.0;
+/// The same on macOS, from the Dock.
+#[cfg(target_os = "macos")]
+const MAC_MARGIN: f32 = 16.0;
 
 /// What the loop does after a tick.
 enum Next {
@@ -70,6 +79,9 @@ struct Popup {
     waiting: bool,
     /// The words were not pasted: the pop-up says so until then.
     unpasted_until: Option<Instant>,
+    /// The yap is over and its paste is on its way: the card stays until then, so a paste that
+    /// fails does not make it leave and come back (macOS).
+    pasting_until: Option<Instant>,
 }
 
 impl Popup {
@@ -124,11 +136,13 @@ impl Popup {
             looked: Instant::now(),
             waiting: false,
             unpasted_until: None,
+            pasting_until: None,
             pointer: Some(Pointer::default()),
         }
     }
 
     /// Open the window; with no output named it lands on the monitor that has focus now.
+    #[cfg(target_os = "linux")]
     fn open(&mut self, cx: &mut Context<Self>) {
         let this = cx.entity();
         self.look = (self.config.ui.popup, self.config.ui.persona);
@@ -137,6 +151,9 @@ impl Popup {
         let (width, height) = card::size(self.look.0);
         let slot = Rc::new(Cell::new(None));
         self.window = Some(slot.clone());
+        if !super::overlay() {
+            crate::wl::POPUP_HAS_KEYBOARD.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let opened = cx.open_window(
             WindowOptions {
                 titlebar: None,
@@ -146,7 +163,7 @@ impl Popup {
                 })),
                 app_id: Some("taptoyap".to_string()),
                 window_background: WindowBackgroundAppearance::Transparent,
-                kind: WindowKind::LayerShell(LayerShellOptions {
+                kind: super::kind(LayerShellOptions {
                     namespace: "taptoyap-popup".to_string(),
                     layer: Layer::Overlay,
                     anchor: Anchor::BOTTOM,
@@ -154,11 +171,66 @@ impl Popup {
                     keyboard_interactivity: KeyboardInteractivity::None,
                     ..Default::default()
                 }),
+                // An ordinary window asks for focus unless told not to; the words go to the
+                // window the person is in, not to this one.
+                focus: false,
+                is_resizable: false,
                 ..Default::default()
             },
             move |window, _| {
                 // An empty input region: every click falls through to the window below.
                 window.set_input_region(Some(&[]));
+                slot.set(Some(window.window_handle()));
+                this
+            },
+        );
+        opened.detach_and_log_err(cx);
+    }
+
+    /// Open the window: a panel that never becomes the active window and lets every click through,
+    /// over every space and full-screen app, on the display with the active window, above the Dock.
+    #[cfg(target_os = "macos")]
+    fn open(&mut self, cx: &mut Context<Self>) {
+        let this = cx.entity();
+        self.look = (self.config.ui.popup, self.config.ui.persona);
+        self.card.figure.warm(self.look.1);
+        let (width, height) = card::size(self.look.0);
+        let active = super::pointer::active_display().map(|id| gpui::DisplayId::new(id.into()));
+        let display = cx
+            .displays()
+            .into_iter()
+            .find(|d| Some(d.id()) == active)
+            .or_else(|| cx.primary_display());
+        let Some(display) = display else { return };
+        let room = display.visible_bounds();
+        let origin = point(
+            room.center().x - px(width / 2.),
+            room.bottom() - px(MAC_MARGIN + height),
+        );
+        self.pointer = Some(Pointer::on(
+            u64::from(display.id()) as u32,
+            origin.x.as_f32() + width / 2.,
+            origin.y.as_f32() + height / 2.,
+        ));
+        let slot = Rc::new(Cell::new(None));
+        self.window = Some(slot.clone());
+        let opened = cx.open_window(
+            WindowOptions {
+                titlebar: None,
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin,
+                    size: Size::new(px(width), px(height)),
+                })),
+                window_background: WindowBackgroundAppearance::Transparent,
+                display_id: Some(display.id()),
+                kind: WindowKind::PopUp,
+                focus: false,
+                is_movable: false,
+                is_resizable: false,
+                ..Default::default()
+            },
+            move |window, _| {
+                crate::macos::click_through(window);
                 slot.set(Some(window.window_handle()));
                 this
             },
@@ -192,10 +264,22 @@ impl Popup {
         .detach();
     }
 
+    /// Close the window. One not yet created (the slot is empty) waits for the next tick.
+    fn close(&mut self, cx: &mut Context<Self>) {
+        if let Some(w) = self.window.as_ref().and_then(|s| s.get()) {
+            self.window = None;
+            cx.update_window(w, |_, window, _| window.remove_window())
+                .ok();
+            #[cfg(target_os = "linux")]
+            crate::wl::POPUP_HAS_KEYBOARD.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     fn shown(&self) -> bool {
-        matches!(self.state, State::Listening | State::Finishing)
+        yapping(self.state, super::overlay())
             || self.waiting
             || self.unpasted_until.is_some()
+            || self.pasting_until.is_some()
     }
 
     /// Say how the ended yap's words stand. A yap that is listening again has the card, so the
@@ -213,10 +297,14 @@ impl Popup {
                 self.waiting = false;
                 self.card.notice(None, false)
             }
-            Paste::Unpasted => {
+            Paste::Unpasted | Paste::Refused(_) => {
                 self.waiting = false;
                 self.unpasted_until = Some(now + UNPASTED_SHOWN);
-                self.card.notice(Some(UNPASTED.into()), true)
+                let why = match paste {
+                    Paste::Refused(why) => why,
+                    _ => unpasted(),
+                };
+                self.card.notice(Some(why.into()), true)
             }
         }
     }
@@ -246,6 +334,13 @@ impl Popup {
                     if s != State::Listening {
                         dirty |= self.card.settle();
                     }
+                    if let Some(sent) = sent_to(&self.config, s) {
+                        dirty |= self.card.notice(Some(sent), false);
+                    }
+                    let ended = self.state == State::Finishing && s == State::Idle;
+                    if cfg!(target_os = "macos") && ended {
+                        self.pasting_until = Some(now + PASTING);
+                    }
                     self.state = s;
                     settings::watched(&self.settings, &event, now, cx);
                 }
@@ -266,15 +361,37 @@ impl Popup {
                     cx,
                 ),
                 Event::Paste(p) => dirty |= self.paste(p, now),
-                Event::CaptureStarted | Event::Error(_) => {}
+                // No journal to read there, so the card says why no yap came of it.
+                #[cfg(target_os = "macos")]
+                Event::Error(ref e) => {
+                    if let Some(why) = crate::macos::microphone::problem(e) {
+                        // "Hear me" says it beside its own button.
+                        if settings::hearing(&self.settings, cx) {
+                            let why = Event::Error(why.into());
+                            settings::watched(&self.settings, &why, now, cx);
+                        } else {
+                            self.unpasted_until = Some(now + UNPASTED_SHOWN);
+                            dirty |= self.card.notice(Some(why.into()), true);
+                        }
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                Event::Error(_) => {}
+                Event::CaptureStarted => {}
             }
         }
         if self.unpasted_until.is_some_and(|t| now >= t) {
             self.unpasted_until = None;
             dirty |= self.card.notice(None, false);
         }
+        if self.pasting_until.is_some_and(|t| now >= t) {
+            self.pasting_until = None;
+        }
         // Leaving only once the yap has been handed over lets the words arrive: the core ends a yap within a bound of its own, so there is no timer here.
         if self.quitting && !self.shown() {
+            if !super::overlay() {
+                self.close(cx);
+            }
             return Next::Quit;
         }
         let target = if self.shown() { 1.0 } else { 0.0 };
@@ -284,16 +401,15 @@ impl Popup {
         } else {
             (self.opacity - step).max(target)
         };
+        if !super::overlay() && !self.shown() {
+            // The words wait until this window has given the keyboard back: no fade.
+            self.opacity = 0.0;
+        }
         // Redraw only what the eye can see change: the fade, a meter bar, the timer, the words.
         if self.shown() && self.window.is_none() {
             self.open(cx);
         } else if !self.shown() && self.opacity == 0.0 {
-            // Not yet created (the slot is empty) means wait one more tick.
-            if let Some(w) = self.window.as_ref().and_then(|s| s.get()) {
-                self.window = None;
-                cx.update_window(w, |_, window, _| window.remove_window())
-                    .ok();
-            }
+            self.close(cx);
         }
         let full = self.shown() && self.look.0 == PopupStyle::Full;
         if full && now.duration_since(self.looked) >= LOOK_EVERY {
@@ -312,7 +428,24 @@ impl Popup {
     }
 }
 
-const UNPASTED: &str = "Went nowhere! Paste it from your clipboard.";
+#[cfg(target_os = "linux")]
+fn unpasted() -> &'static str {
+    "Went nowhere! Paste it from your clipboard."
+}
+#[cfg(target_os = "macos")]
+use crate::macos::not_typed as unpasted;
+
+/// What the pop-up says of a server that gets the yap: its voice from the start, when there are no
+/// words to show, or its words once it is over, when they go to be tidied.
+fn sent_to(cfg: &Config, state: State) -> Option<String> {
+    match state {
+        State::Listening | State::Finishing if cfg.voice_goes_to().is_some() => {
+            cfg.voice_goes_to().map(|h| format!("Voice goes to {h}"))
+        }
+        State::Finishing => cfg.words_go_to().map(|h| format!("Words go to {h}")),
+        _ => None,
+    }
+}
 
 /// What the pop-up says while the words wait for the window the yap began in.
 fn waiting(app: &str) -> String {
@@ -338,13 +471,29 @@ impl Render for Popup {
 /// Run the GPUI app on this thread until the tray's Quit.
 pub fn run(inbox: Receiver<Wake>, config: Arc<Config>, handle: Handle) {
     // No window is open between yaps, so only the tray's Quit may end the app.
-    application()
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx: &mut App| {
-            // The model outlives every window: it opens one when a yap starts, closes it after the fade.
-            let popup = cx.new(|cx| Popup::new(inbox, config, handle, cx));
-            std::mem::forget(popup);
-        });
+    let app = application().with_quit_mode(QuitMode::Explicit);
+    // No Dock icon and no menu bar of its own: it is in the background until asked for.
+    #[cfg(target_os = "macos")]
+    let app = app.with_windowing(gpui::WindowingRequest::Headless);
+    // Opened again while it runs: the settings, as the launcher does on Linux. With the menu bar
+    // item hidden this is the way back to them.
+    #[cfg(target_os = "macos")]
+    app.on_reopen({
+        let handle = handle.clone();
+        move |_| handle.post(crate::control::Command::Settings)
+    });
+    app.run(move |cx: &mut App| {
+        // The model outlives every window: it opens one when a yap starts, closes it after the fade.
+        let popup = cx.new(|cx| Popup::new(inbox, config, handle, cx));
+        std::mem::forget(popup);
+    });
+}
+
+/// A yap shows the pop-up while it listens and, on an overlay, while it finishes. An ordinary
+/// window (no layer-shell) can take the keyboard when it opens, so it goes before the words are
+/// typed: the paste key must reach the window the person is in, not this one.
+fn yapping(state: State, overlay: bool) -> bool {
+    state == State::Listening || (overlay && state == State::Finishing)
 }
 
 #[cfg(test)]
@@ -352,10 +501,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_wait_names_the_app_when_it_is_known_and_the_failure_says_where_the_words_are() {
+    fn an_ordinary_window_is_gone_before_the_words_are_typed() {
+        assert!(yapping(State::Listening, false));
+        assert!(
+            !yapping(State::Finishing, false),
+            "typing follows: focus must be back"
+        );
+        assert!(
+            yapping(State::Finishing, true),
+            "an overlay never takes the keyboard"
+        );
+        assert!(!yapping(State::Idle, true));
+    }
+
+    #[test]
+    fn each_notice_names_the_app_the_server_or_where_the_words_are() {
         assert_eq!(waiting("firefox"), "Waiting for firefox: go back to it");
         assert_eq!(waiting(""), "Waiting for your app: go back to it");
-        assert_eq!(UNPASTED, "Went nowhere! Paste it from your clipboard.");
+        #[cfg(target_os = "linux")]
+        assert_eq!(unpasted(), "Went nowhere! Paste it from your clipboard.");
+    }
+
+    #[test]
+    fn a_server_that_gets_the_voice_or_the_words_is_named() {
+        let said = |engine: &str, tidy: bool| {
+            let cfg = Config::from_toml(&format!(
+                "[engine]\nname = \"{engine}\"\n[tidy]\non = {tidy}\n\
+                 [endpoint]\nurl = \"http://box.lan:80/v1\"\nmodel = \"m\""
+            ))
+            .unwrap();
+            [State::Listening, State::Finishing, State::Idle]
+                .map(|s| sent_to(&cfg, s).unwrap_or_default())
+        };
+        let voice = "Voice goes to box.lan";
+        assert_eq!(said("whisper", false), ["", "", ""]);
+        assert_eq!(said("whisper", true), ["", "Words go to box.lan", ""]);
+        assert_eq!(said("endpoint", false), [voice, voice, ""]);
+        assert_eq!(said("endpoint", true), [voice, voice, ""]);
     }
 
     #[test]

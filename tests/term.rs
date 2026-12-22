@@ -1,6 +1,7 @@
 //! `taptoyap run` told to stop mid-yap: the words are typed and stay on the clipboard (no old
 //! clipboard is put back) before it exits 0. The binary runs headless on the stub engine, with stand-ins for the clipboard and
-//! the virtual keyboard first on its PATH.
+//! the virtual keyboard first on its PATH. On macOS a bare binary presses no paste key, so the words
+//! reach the clipboard alone, which is a pasteboard of the test's own.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -57,15 +58,18 @@ fn a_term_mid_yap_types_the_words_leaves_them_on_the_clipboard_and_exits_zero() 
         ),
     );
     tool(&tools, "wtype", &format!("echo paste >> {log_s}"));
-
     let path = format!(
         "{}:{}",
         tools.display(),
         std::env::var("PATH").unwrap_or_default()
     );
+    let board = format!("taptoyap-term-{}", std::process::id());
+    #[cfg(target_os = "macos")]
+    own_board(&board);
     let mut child = Command::new(env!("CARGO_BIN_EXE_taptoyap"))
         .arg("run")
         .env("PATH", path)
+        .env("TAPTOYAP_PASTEBOARD", &board)
         .env("XDG_RUNTIME_DIR", &run)
         .env("XDG_CONFIG_HOME", &cfg)
         .env_remove("WAYLAND_DISPLAY")
@@ -103,7 +107,45 @@ fn a_term_mid_yap_types_the_words_leaves_them_on_the_clipboard_and_exits_zero() 
     let status = wait_exit(&mut child);
     assert!(status.success(), "{status}");
 
-    let log = fs::read_to_string(&log).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let words = take(&board);
+        assert!(words.starts_with("word1 word2"), "{words:?}");
+        assert!(!log.exists(), "no helper of the PATH's ran");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[cfg(target_os = "linux")]
+    judge(&dir, &log);
+}
+
+/// Stop unless the pasteboard `name` is there, empty, and not the person's clipboard: nothing may be
+/// started that could write to that.
+#[cfg(target_os = "macos")]
+fn own_board(name: &str) {
+    use objc2_app_kit::NSPasteboard;
+    let board = NSPasteboard::pasteboardWithName(&objc2_foundation::NSString::from_str(name));
+    let general = NSPasteboard::generalPasteboard();
+    assert_eq!(board.name().to_string(), name, "no pasteboard of its own");
+    assert_ne!(board.name(), general.name(), "that is the clipboard");
+    assert!(board.types().is_none_or(|t| t.is_empty()), "a used one");
+}
+
+/// The words on the pasteboard `name`, which is then given back to the system.
+#[cfg(target_os = "macos")]
+fn take(name: &str) -> String {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    let board = NSPasteboard::pasteboardWithName(&objc2_foundation::NSString::from_str(name));
+    // SAFETY: a constant of the framework.
+    let words = board.stringForType(unsafe { NSPasteboardTypeString });
+    // SAFETY: the board is the test's own and used no more.
+    let () = unsafe { objc2::msg_send![&*board, releaseGlobally] };
+    words.map(|w| w.to_string()).unwrap_or_default()
+}
+
+/// The words were copied, then pasted, and nothing was put back.
+#[cfg(target_os = "linux")]
+fn judge(dir: &Path, log: &Path) {
+    let log = fs::read_to_string(log).unwrap();
     let lines: Vec<&str> = log.lines().collect();
     assert!(lines[0].starts_with("set:word1 word2"), "{lines:?}");
     assert!(lines.contains(&"paste"), "{lines:?}");
@@ -112,5 +154,5 @@ fn a_term_mid_yap_types_the_words_leaves_them_on_the_clipboard_and_exits_zero() 
         "no old clipboard is put back: {lines:?}"
     );
     assert_eq!(lines.last(), Some(&"paste"), "{lines:?}");
-    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(dir);
 }

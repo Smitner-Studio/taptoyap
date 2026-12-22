@@ -3,6 +3,8 @@
 //! the clipboard. Run it on an agent screen with a text field focused:
 //! `cargo test --test live_typing -- --ignored`, then read the window.
 
+#![cfg(target_os = "linux")]
+
 use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::time::Duration;

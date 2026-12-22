@@ -1,9 +1,11 @@
-//! The real desk: Hyprland or Sway for the focused window, `wl-copy` for the clipboard when this
-//! process cannot serve it, `wtype` for the paste key (Wayland's virtual-keyboard protocol). All are run as
-//! commands with a deadline, so a frozen compositor or clipboard owner cannot hold a yap. They
+//! The real desk: Hyprland, Sway, niri or KWin for the focused window, `wl-copy` for the clipboard when this
+//! process cannot serve it, `wtype` for the paste key (Wayland's virtual-keyboard protocol) or, where
+//! the compositor has none, the remote-input portal (`portal`). The commands run
+//! with a deadline, so a frozen compositor or clipboard owner cannot hold a yap. They
 //! come from the package's wrapper (`flake.nix`); a missing one is an error naming it.
 
-use super::{Desk, Window, serve};
+use super::portal::{self, Key, Portal};
+use super::{Desk, Window, kwin, serve};
 use crate::{Error, Result};
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -12,6 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+/// A bound for a pop-up that hangs, not for a busy machine.
+const POPUP_CLOSES: Duration = Duration::from_secs(10);
 const DEADLINE: Duration = Duration::from_secs(2);
 /// A new offer waits until nobody has read it for this long (a clipboard history's reads), but no
 /// longer than `OFFER_MAX`: that is the most a paste is held back.
@@ -22,10 +26,29 @@ pub(super) const TEXT: &str = "text/plain;charset=utf-8";
 pub(super) const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
 
 /// The desk of the running session. `reads` counts the reads of the text last offered, while
-/// that offer is ours (see `serve`).
-#[derive(Default)]
+/// that offer is ours (see `serve`). `portal` is there when the compositor has no virtual
+/// keyboard: the paste key goes through it, not through `wtype`.
 pub struct WaylandDesk {
     reads: Option<Arc<AtomicU32>>,
+    portal: Option<Portal>,
+}
+
+impl Default for WaylandDesk {
+    fn default() -> Self {
+        WaylandDesk {
+            reads: None,
+            portal: needs_portal(crate::wl::globals()).then(|| Portal::new(kde())),
+        }
+    }
+}
+
+/// The paste key goes through the portal only where the compositor has no virtual keyboard.
+fn needs_portal(globals: crate::wl::Globals) -> bool {
+    !globals.virtual_keyboard
+}
+
+fn kde() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| kwin::is_kde(&d))
 }
 
 struct Ran {
@@ -174,6 +197,23 @@ fn parse_sway(json: &str) -> Option<Window> {
     }))
 }
 
+/// The focused window from `niri msg --json focused-window`: one object, `null` when none.
+fn parse_niri(json: &str) -> Option<Window> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    Some(Window {
+        id: v
+            .get("id")
+            .and_then(Value::as_u64)
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
+        class: v
+            .get("app_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
 impl Desk for WaylandDesk {
     fn focused(&mut self) -> Option<Window> {
         let (mut cmd, parse): (Command, fn(&str) -> Option<Window>) =
@@ -185,6 +225,12 @@ impl Desk for WaylandDesk {
                 let mut c = Command::new("swaymsg");
                 c.args(["-r", "-t", "get_tree"]);
                 (c, parse_sway)
+            } else if std::env::var_os("NIRI_SOCKET").is_some() {
+                let mut c = Command::new("niri");
+                c.args(["msg", "--json", "focused-window"]);
+                (c, parse_niri)
+            } else if kde() {
+                return kwin::focused(DEADLINE);
             } else {
                 return None;
             };
@@ -207,6 +253,15 @@ impl Desk for WaylandDesk {
     /// Served from here when the compositor has data-control, so the reads can be counted; else
     /// by `wl-copy`, and the paste cannot be told from nothing.
     fn offer(&mut self, text: &str) -> Result<()> {
+        // An ordinary pop-up window (GNOME) has the keyboard until it is closed: the paste key
+        // sent before that would go to it.
+        let end = Instant::now() + POPUP_CLOSES;
+        while crate::wl::POPUP_HAS_KEYBOARD.load(Ordering::SeqCst) {
+            if Instant::now() >= end {
+                return Err(Error::new("the pop-up did not close"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.reads = serve::offer(text).ok();
         let Some(reads) = &self.reads else {
             return self.set(text, true);
@@ -226,10 +281,22 @@ impl Desk for WaylandDesk {
         self.reads.as_ref().map(|r| r.load(Ordering::SeqCst))
     }
 
+    fn refused(&self) -> Option<&'static str> {
+        self.portal.as_ref().and_then(Portal::why)
+    }
+
     fn paste(&mut self, shift: bool, window: Option<&str>) -> Result<()> {
         let mods = if shift { "CTRL SHIFT" } else { "CTRL" };
         if let Some(sent) = hypr_send(mods, "V", window) {
             return sent;
+        }
+        if let Some(portal) = &mut self.portal {
+            let mods: &[Key] = if shift {
+                &[Key::Ctrl, Key::Shift]
+            } else {
+                &[Key::Ctrl]
+            };
+            return portal.send(&portal::chord(mods, Key::V));
         }
         let mut cmd = Command::new("wtype");
         cmd.args(["-M", "ctrl"]);
@@ -277,6 +344,28 @@ fn wtype(cmd: &mut Command) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::wl::Globals;
+
+    #[test]
+    fn only_a_compositor_without_a_virtual_keyboard_types_through_the_portal() {
+        let vk = "zwp_virtual_keyboard_manager_v1";
+        for (desktop, interfaces, portal) in [
+            (
+                "sway, niri, hyprland",
+                vec!["zwlr_layer_shell_v1", vk],
+                false,
+            ),
+            ("kde", vec!["zwlr_layer_shell_v1"], true),
+            ("gnome", vec!["xdg_wm_base"], true),
+        ] {
+            assert_eq!(
+                super::needs_portal(Globals::of(interfaces)),
+                portal,
+                "{desktop}"
+            );
+        }
+    }
+
     #[test]
     fn a_late_reader_is_waited_for_and_a_chatty_one_is_bounded() {
         // A history that reads 40 ms after the offer is in the count, and nothing more follows.
@@ -349,5 +438,16 @@ mod tests {
         assert_eq!((w.id.as_str(), w.class.as_str()), ("4", "Gedit"));
         let none = r#"{"id":1,"focused":true,"nodes":[],"floating_nodes":[]}"#;
         assert_eq!(parse_sway(none).unwrap().id, "");
+    }
+
+    #[test]
+    fn niri_reports_the_focused_window() {
+        // A reply recorded from niri 26.04 with a zenity window focused.
+        let reply = r#"{"id":2,"title":"field","app_id":"zenity","pid":18940,"workspace_id":1,"is_focused":true,"is_floating":true,"is_urgent":false,"layout":{"pos_in_scrolling_layout":null,"tile_size":[300.0,247.0],"window_size":[300,247],"tile_pos_in_workspace_view":[488.0,223.0],"window_offset_in_tile":[0.0,0.0]},"focus_timestamp":{"secs":556,"nanos":477523583}}"#;
+        let w = parse_niri(reply).unwrap();
+        assert_eq!((w.id.as_str(), w.class.as_str()), ("2", "zenity"));
+        // No window focused: a window with an empty id, as on the other desks.
+        assert_eq!(parse_niri("null").unwrap().id, "");
+        assert_eq!(parse_niri("not json"), None);
     }
 }

@@ -8,10 +8,56 @@ tasks:
     cmds:
       - cargo build --locked
 
+  settings:
+    desc: "Build this checkout and open its settings window on the stub engine, with a throwaway config; on Linux it refuses while a Tap to Yap runs; Done closes the window, Ctrl+C ends the app - task settings"
+    cmds:
+      - cargo build --locked
+      - |
+        dir=$(mktemp -d)
+        trap 'rm -rf "${dir:?}"' EXIT
+        mkdir "$dir/taptoyap"
+        printf '[engine]\nname = "stub"\n' > "$dir/taptoyap/config.toml"
+        export XDG_CONFIG_HOME="$dir"
+        # On Linux the compositor's socket is in the session's runtime directory, so that one stays;
+        # there a second instance would replace the first, so none may be running.
+        if [ "$(uname)" = Linux ]; then
+          if target/debug/taptoyap status > /dev/null 2>&1; then
+            echo "settings: Tap to Yap is running, quit it first" >&2; exit 1
+          fi
+        else
+          export XDG_RUNTIME_DIR="$dir"
+        fi
+        (for _ in $(seq 50); do
+          target/debug/taptoyap settings > "$dir/log" 2>&1 && exit 0
+          sleep 0.2
+        done; cat "$dir/log" >&2) &
+        target/debug/taptoyap run
+
   test:
     desc: "Run the unit tests - task test"
     cmds:
       - cargo test --locked
+
+  test-land:
+    desc: "Run the whole unit suite (cargo test --locked, compile included) within BUDGET seconds, times LOAD_STRETCH when set, and print one verdict line: ok with the test and skipped counts, red, or over budget - task test-land [BUDGET=300]"
+    vars:
+      BUDGET: '{{.BUDGET | default "300"}}'
+    cmds:
+      - |
+        deadline=$(awk -v b={{.BUDGET | shellQuote}} -v f="${LOAD_STRETCH:-1}" 'BEGIN { s = (f < 1 ? 1 : f); printf "%d", b * s + 0.999 }')
+        log=$(mktemp); start=$(date +%s); rc=0
+        timeout "$deadline" cargo test --locked > "$log" 2>&1 || rc=$?
+        took=$(( $(date +%s) - start ))
+        if [ "$rc" -eq 124 ]; then
+          tail -n 20 "$log"; rm -f "$log"
+          echo "test-tier: over budget mode=all budget={{.BUDGET}}s for load = ${deadline}s" >&2; exit 1
+        elif [ "$rc" -ne 0 ]; then
+          grep -v -E '^test .* \.\.\. ok$|^ +(Compiling|Downloaded|Downloading|Checking|Fresh|Running|Doc-tests) ' "$log" | head -n 200; rm -f "$log"
+          echo "test-tier: red mode=all rc=$rc in ${took}s" >&2; exit 1
+        fi
+        counts=$(awk '/^test result: / { p += $4; i += $8 } END { print p + 0, i + 0 }' "$log"); rm -f "$log"
+        set -- $counts
+        echo "test-tier: ok mode=all tests=$1 skipped=$2 in ${took}s (budget {{.BUDGET}}s)"
 
   lint:
     desc: "Check Rust and Nix formatting, run clippy with warnings as errors, fail on a dependency whose licence is not on the allowlist in deny.toml or that does not come from crates.io, validate the desktop file, and audit Cargo.lock offline against the pinned RustSec advisory database (its date is printed) - task lint"
@@ -36,6 +82,36 @@ tasks:
         locked=$(grep -c '^name = ' Cargo.lock);
         echo "size: rust_lines=$lines crates_direct=$direct crates_locked=$locked"
 
+  app:
+    desc: "macOS: build this checkout's Tap to Yap.app, sign it and open it, replacing the one running - task app"
+    platforms: [darwin]
+    cmds:
+      - task: app-build
+      # An ad hoc build is a new app to macOS, and what the last one was allowed only looks allowed.
+      - |
+        if codesign -dv "target/Tap to Yap.app" 2>&1 | grep -q '^Signature=adhoc'; then
+          tccutil reset All studio.smitner.taptoyap > /dev/null || true
+        fi
+      - task: app-open
+
+  app-open:
+    desc: "macOS: open the Tap to Yap.app that is already built, replacing the one running, and say when it is ready; its messages go to target/taptoyap.log - task app-open"
+    platforms: [darwin]
+    cmds:
+      - bash share/macos/open.sh
+
+  app-build:
+    desc: "macOS: build and sign target/Tap to Yap.app without opening it, the build half of task app - task app-build"
+    platforms: [darwin]
+    cmds:
+      - bash share/macos/bundle.sh
+
+  mac-cert:
+    desc: "macOS: once, make the free certificate task app signs with, so macOS keeps the app's permissions between builds; it asks for your password - task mac-cert"
+    platforms: [darwin]
+    cmds:
+      - bash share/macos/cert.sh
+
   try-build:
     desc: "Build this checkout's package with Nix and print its store path, the build half of task try - task try-build"
     summary: |
@@ -52,10 +128,9 @@ tasks:
       is a store hit) and runs its `taptoyap run` (nix/try.sh). An installed Tap to Yap (the Home
       Manager module's user service) is stopped for the try and started again when it ends,
       Ctrl+C and a crash included. The binds are not touched: the Home Manager module's binds call
-      `taptoyap tap down|up` and `taptoyap sent`, which reach whichever instance owns the socket,
-      so while the service is paused they drive this build. Without the module, bind Super's press
-      and release to `taptoyap tap down|up` and Enter to `taptoyap sent` yourself. No config file
-      is edited.
+      `taptoyap tap down|up`, which reaches whichever instance owns the socket, so while the
+      service is paused they drive this build. Without the module, bind Super's press and release
+      to `taptoyap tap down|up` yourself. No config file is edited.
       Words are typed by the config at $XDG_CONFIG_HOME/taptoyap/config.toml.
     cmds:
       - >-

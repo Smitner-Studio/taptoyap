@@ -1,8 +1,9 @@
-//! The tray: one icon that is dimmed while Off, red while yapping, plain while idle. A left click
+//! The tray: one icon that is struck through while Off, red while yapping, plain while idle. A left click
 //! switches On/Off (so a tap of the earbud can play music again); the right-click menu starts or
 //! stops a yap, opens the settings window and quits.
 
 use super::Wake;
+use super::mark::{self, Mark};
 use crate::control::Command;
 use crate::core::Handle;
 use crate::event::{Event, State};
@@ -119,48 +120,25 @@ pub fn start(handle: Handle, events: Receiver<Event>, ui: Sender<Wake>, shown: b
     });
 }
 
-/// The icon: a microphone, drawn here so there is no image file and no image crate. 32x32,
-/// ARGB32 as the StatusNotifierItem spec wants it.
+/// The lemon, 32x32, ARGB32 as the StatusNotifierItem spec wants it. Its mouth stays at one step
+/// while yapping: each change would be a D-Bus round trip to the bar.
 fn icon(state: State) -> ksni::Icon {
-    const N: i32 = 32;
-    const SUB: i32 = 4;
-    let (r, g, b, alpha) = match state {
-        State::Off => (0x90, 0x90, 0x90, 0.45),
-        State::Listening => (0xe5, 0x48, 0x4d, 1.0),
-        _ => (0xee, 0xee, 0xee, 1.0),
+    const N: usize = 32;
+    let (mark, [r, g, b], dim) = match state {
+        State::Off => (Mark::Off, [0x90; 3], 0.6),
+        State::Listening => (Mark::Yapping(2), [0xe5, 0x48, 0x4d], 1.0),
+        _ => (Mark::Idle, [0xee; 3], 1.0),
     };
-    let mut data = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let mut hit = 0;
-            for sy in 0..SUB {
-                for sx in 0..SUB {
-                    let px = x as f32 + (sx as f32 + 0.5) / SUB as f32;
-                    let py = y as f32 + (sy as f32 + 0.5) / SUB as f32;
-                    hit += mic(px, py) as i32;
-                }
-            }
-            let a = (hit as f32 / (SUB * SUB) as f32 * alpha * 255.0) as u8;
-            // Clear pixels carry no colour: a host that reads the pixmap as premultiplied
-            // (swaybar does) would draw them as bright blocks.
-            data.extend_from_slice(&if a == 0 { [0; 4] } else { [a, r, g, b] });
-        }
-    }
+    // Clear pixels carry no colour: a host that reads the pixmap as premultiplied (swaybar does)
+    // would draw them as bright blocks.
+    let data = mark::alpha(mark, N)
+        .into_iter()
+        .map(|a| (a as f32 * dim) as u8)
+        .flat_map(|a| if a == 0 { [0; 4] } else { [a, r, g, b] })
+        .collect();
     ksni::Icon {
-        width: N,
-        height: N,
+        width: N as i32,
+        height: N as i32,
         data,
     }
-}
-
-/// Is the point inside the microphone: a capsule, the cradle under it, a stem and a foot.
-fn mic(x: f32, y: f32) -> bool {
-    // The capsule: everything within 5 of the segment (16, 9)-(16, 14).
-    let cy = y.clamp(9.0, 14.0);
-    let capsule = (x - 16.0).hypot(y - cy) <= 5.0;
-    // The cradle: a ring, lower half only, round the capsule's lower end.
-    let ring = ((x - 16.0).hypot(y - 14.0) - 9.0).abs() <= 1.1 && y >= 14.0;
-    let stem = (15.0..=17.0).contains(&x) && (23.0..=27.0).contains(&y);
-    let foot = (11.0..=21.0).contains(&x) && (27.0..=29.0).contains(&y);
-    capsule || ring || stem || foot
 }

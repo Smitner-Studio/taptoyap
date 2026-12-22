@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 /// A guess is made after this much new audio in the open piece.
 const GUESS_EVERY: usize = SAMPLE_RATE as usize * 8 / 10;
+/// The first guess of a piece waits for this much: a model given less writes what was not said.
+const FIRST_GUESS: usize = SAMPLE_RATE as usize * 12 / 10;
 /// The final reading takes at most this much audio at once (Whisper's own window is 30 s).
 const WINDOW: usize = SAMPLE_RATE as usize * 30;
 /// A read of a local model is given this long, plus `SLOWEST` times its audio, before it is taken
@@ -102,7 +104,7 @@ impl Transcriber {
         let preview = !engine.whole_yap();
         let (jobs, job_rx) = channel();
         let (out, heard) = channel();
-        let trace = std::env::var_os("TAPTOYAP_TRACE").is_some();
+        let trace = crate::debug_var("TAPTOYAP_TRACE").is_some();
         let progress = Arc::new(Progress::default());
         let seen = progress.clone();
         let thread = std::thread::spawn(move || {
@@ -139,7 +141,7 @@ impl Transcriber {
         &self.name
     }
 
-    /// Hand the worker what the phrase module has found since the last call, and return the words
+    /// Hand the worker what the pop-up's phrase judge has found since the last call, and return the words
     /// it has finished, for the pop-up. A preview that cannot be read shows nothing: the final
     /// reading is what reports a failing engine.
     pub fn feed(&mut self, phrases: &Phrases) -> Words {
@@ -153,7 +155,7 @@ impl Transcriber {
         }
         self.sent = sealed.len();
         if let Some(open) = phrases.open()
-            && open.len() >= self.guessed + GUESS_EVERY
+            && open.len() >= FIRST_GUESS.max(self.guessed + GUESS_EVERY)
         {
             let _ = self.send(Job::Open(sealed.len(), open.to_vec()));
             self.guessed = open.len();
@@ -162,7 +164,7 @@ impl Transcriber {
     }
 
     /// The yap ended: read its speech in windows of at most 30 s cut between phrases. A window that
-    /// cannot be read, or a worker that is gone or reads past its bound, gives the preview's words
+    /// cannot be read, or a worker that is gone or reads past its bound, gives the whole preview's words
     /// and a problem; such a worker is left behind (never joined) and read from no more. A yap
     /// with no speech reads nothing and waits for nothing, however long the guess in progress is;
     /// so ending "Hear me" does not notice an engine that is already hung, and the next yap with
@@ -175,7 +177,7 @@ impl Transcriber {
         } else {
             let lens: Vec<usize> = speech.iter().map(Vec::len).collect();
             let spans = windows(&lens, if self.preview { WINDOW } else { usize::MAX });
-            let audio = spans.iter().map(|s| speech[s.clone()].concat()).collect();
+            let audio = spans.into_iter().map(|s| speech[s].concat()).collect();
             let (reply, answer) = channel();
             let read = self
                 .send(Job::Final(audio, reply))
@@ -184,7 +186,7 @@ impl Transcriber {
             self.died = read.is_none();
             // A preview that finished while the final reading waited is still the best fallback.
             self.collect(usize::MAX);
-            reading = compose(&spans, read, &self.previews);
+            reading = compose(read, &self.previews);
         }
         if self.died {
             // A hung model never ends its thread, and joining it would hang the core in its place.
@@ -260,30 +262,25 @@ impl Transcriber {
     }
 }
 
-/// The windows' text; a window that failed (all, if `read` is `None`) gives its phrases' previews.
-/// A yap whose speech reads as no words at all is a problem: the final reading is the authority
-/// and nothing is typed, but it must not end as if all were well.
-fn compose(
-    spans: &[Range<usize>],
-    read: Option<Vec<Result<String>>>,
-    previews: &[String],
-) -> Reading {
+/// The windows' text. If one failed (`read` is `None` when the worker did), the preview's words stand
+/// in for the whole yap: its phrases are not the final reading's (`Phrases::shown`). A yap whose speech reads as
+/// no words at all is a problem: the final reading is the authority and nothing is typed, but it must
+/// not end as if all were well.
+fn compose(read: Option<Vec<Result<String>>>, previews: &[String]) -> Reading {
     let mut reading = Reading::default();
-    for (i, span) in spans.iter().enumerate() {
-        match read.as_ref().and_then(|r| r.get(i)) {
-            Some(Ok(text)) => append(&mut reading.text, text),
-            failed => {
-                reading.problem.get_or_insert_with(|| match failed {
-                    Some(Err(e)) => e.to_string(),
-                    _ => DIED.to_string(),
-                });
-                for phrase in span.clone() {
-                    append(&mut reading.text, previews.get(phrase).map_or("", |w| w));
-                }
-            }
+    let read = read.unwrap_or_else(|| vec![Err(Error::new(DIED))]);
+    let texts: Result<Vec<String>> = read.into_iter().collect();
+    let words = match &texts {
+        Ok(texts) => texts,
+        Err(e) => {
+            reading.problem = Some(e.to_string());
+            previews
         }
+    };
+    for part in words {
+        append(&mut reading.text, part);
     }
-    if !spans.is_empty() && reading.text.is_empty() {
+    if reading.text.is_empty() {
         reading.problem.get_or_insert_with(|| NOTHING.to_string());
     }
     reading
@@ -547,27 +544,21 @@ mod tests {
 
     #[test]
     fn a_window_that_reads_empty_types_nothing_and_is_a_problem_whatever_the_previews_said() {
-        let span = 0..2;
-        let spans = std::slice::from_ref(&span);
         let previews = ["Okay.".to_string(), "there".to_string()];
-        let reading = compose(spans, Some(vec![Ok(String::new())]), &previews);
+        let reading = compose(Some(vec![Ok(String::new())]), &previews);
         assert_eq!(reading.text, "");
         assert!(reading.problem.is_some_and(|p| p.contains("no words")));
         // One window with words is all that is typed; an empty one beside it is not a problem.
-        let two = [0..1, 1..2];
-        let reading = compose(
-            &two,
-            Some(vec![Ok(String::new()), Ok("hi".into())]),
-            &previews,
-        );
+        let reading = compose(Some(vec![Ok(String::new()), Ok("hi".into())]), &previews);
         assert_eq!((reading.text.as_str(), reading.problem), ("hi", None));
-        // A window that failed still gives the preview's words, as before.
-        let failed = Some(vec![Err(Error::new("out of memory"))]);
-        let reading = compose(spans, failed, &previews);
+        // A window that failed gives the preview's words.
+        let failed = Some(vec![Ok("hi".into()), Err(Error::new("out of memory"))]);
+        let reading = compose(failed, &previews);
         assert_eq!(reading.text, "Okay. there");
         assert!(reading.problem.is_some_and(|p| p.contains("memory")));
-        let reading = compose(&[], Some(Vec::new()), &[]);
-        assert_eq!(reading, Reading::default(), "no speech, nothing to say");
+        let reading = compose(None, &previews);
+        assert_eq!(reading.text, "Okay. there");
+        assert!(reading.problem.is_some_and(|p| p.contains("died")));
     }
 
     #[test]

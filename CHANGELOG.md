@@ -18,6 +18,76 @@ advisory-db`, then `task lint`).
 
 ### Removed
 
+## [0.2.0] - 2026-12-22
+
+**Now on the Mac too.** Double-tap Command, talk, and your words are typed where the cursor is. It
+needs Apple silicon and macOS 14 or later, and for now you build it yourself: "On a Mac" in the
+README.
+
+**For everyone, Linux included:**
+
+- It hears you in a noisy room. On 255 public recordings kept aside while we worked, wrong words fell
+  from 19 in 100 to 12, and in the noisy ones from 49 to 24.
+- It types on GNOME and KDE Plasma, once you allow it.
+- A graphics error no longer silences it until you restart it.
+- The icon is a laughing lemon.
+- **You may have to act:** Enter no longer ends a yap. If you made a bind for `taptoyap sent`, remove it.
+  If `engine.model` names a model of your own, add its sha256 as `engine.model_sha256`.
+
+**Not tried yet:** a macOS older than 27, and GNOME and KDE with a real voice at a real desk.
+
+### Added
+
+- **GNOME and KDE Plasma: the words type**: neither has the virtual keyboard the typing used, so there the paste key goes through the desktop's own remote-input permission, asked once at the first start and remembered in the state directory. A no, or a question not answered yet, leaves the words on the clipboard and the pop-up says which it was. On GNOME, which has no layer for it, the pop-up and the settings are ordinary windows, and the pop-up closes before the words are typed. On KDE the words wait for the window the yap began in, and a terminal gets Ctrl+Shift+V. Nothing changes on Hyprland, Sway and niri.
+- **Install on other distros**: the README has a section for Ubuntu and Fedora (and anything like them): the packages to run it and to build it, rustup, `cargo build --release --locked`, the speech model's address and checksum with where to put it, the udev rule for the earbud, and the binds.
+- **A release tarball for each version**: pushing a `v*` tag builds the x86_64 Linux binary on Ubuntu 24.04 (the Vulkan build, for any CPU with AVX2) and attaches a tarball (binary, licence, the install text) and its checksum to a draft GitHub release, which a person then publishes, using only the workflow's built-in token.
+- **It builds on macOS** (Apple silicon, no Xcode needed): `nix develop` has a macOS shell, the tests pass, Whisper runs on Metal and the settings window opens (`task settings` shows it on canned words with a throwaway config). On Linux the build and dependencies are the same; Enter is the one change there (see Removed).
+- **The microphone on macOS**: the system's own audio queue records the default input or the one picked in the settings, in the engine's format. macOS asks once whether the app may listen; until then a yap says where to allow it.
+- **Double-tap Command on macOS** starts a yap and one tap ends it, by the same rule as Super on Linux. The app listens for modifier-key changes only, so no letter and no other key press ever reaches it; another key in between cancels the double-tap. macOS wants the app trusted for accessibility first.
+- **Typing on macOS**: the words go into the app you were in, by the clipboard and Command+V, once the yap is over. They stay on the clipboard, on this Mac only (Handoff offers them to no other device) and marked so clipboard histories skip them; a paste that could not be sent says so, and its words are not marked.
+- **The pop-up and a menu bar item on macOS**: the same pop-up, above the Dock on the display you are on, never taking the keyboard or a click; and a lemon in the menu bar, whose menu starts and stops a yap, switches the app off, opens the settings and quits. It also says what macOS still has to allow.
+- **The Mac app speaks for itself, without a terminal**: once macOS has allowed what a yap needs, it says one time how to start and end one; and if it cannot start, a window says why.
+- **The licence notices of everything built in**: the Linux tarball carries them in `THIRD-PARTY-LICENSES.txt`.
+- **A Mac app**: `task app` builds, signs and opens `Tap to Yap.app`, and `task mac-cert` makes the free certificate that lets macOS remember its permissions between builds.
+- **The earbud tap on macOS**: while it is in use, Tap to Yap takes the play control, since macOS gives an earbud's tap to the app that is playing; off, or with the app Off, it lets go.
+- **A notice when macOS answers the same double tap**: if Apple's Dictation or Siri also comes up on two taps of Command, the app says so once and names the setting to change. It reads those settings and never changes them. It replaces the line about Dictation that `task app-open` printed.
+
+### Changed
+
+- **With the earbud tap on, a yap on a Mac records with the Mac's own microphone** when the default one is an earbud's: an earbud whose microphone is open is in a call, so the tap that ended a yap also brought up Apple's "Microphone Off" notice, and one just after a yap was lost. Pick the earbud's microphone in the settings to use it anyway. Without the earbud tap nothing changes.
+- **The icon is a laughing lemon**, on the Mac and in Linux launchers, and the mark in the menu bar and the tray.
+- **`taptoyap status` says `earbud=on` on a Mac** while the earbud tap is switched on and the app is not Off, so a music player that holds the earbud's tap can leave it to a yap, with `taptoyap toggle`. Any other player keeps its tap.
+- **The earbud tap on a Mac is off until you turn it on**: macOS does not tell an app whether a "play" came from an earbud or from the keyboard's play key, so with it on by default, pressing play to resume music started a yap. Turned on in the settings, it works only while your sound goes to a Bluetooth earbud and no other app is playing, and then the play key starts a yap too; with the speakers or a wired headset, neither does. Nothing changes on Linux.
+
+- **The agent prompt no longer stops off NixOS**: it points at "Install on other distros", and if the install is blocked on the machine it tells the agent to clone the repository, make it work there, and ask before offering the fix back as a pull request. The README's "Tell your agent" block and the website's copy are the same text.
+
+- **The README reads for a stranger on a Mac or on Linux**: the Mac part says, in order, to turn off Apple's own two taps of Command, how to get Nix and the command line tools, which two permissions macOS asks for and why, what the app can and cannot see, and how to remove everything; the agent prompt points a Mac at it. Every command runs as written (`task app-open` inside `nix develop`, the model named in the config by one line), Linux says how to remove it, and the text says each thing once and is shorter. The microphone question on a Mac now says it also opens while you test it in the settings.
+
+- **A dropdown terminal's window class is no longer built in**: the list of terminals the app pastes into with Ctrl+Shift+V names no one's dropdown. A terminal whose class that list and the "term" rule miss goes in `typing.terminals` in the config file, as the settings in the Nix module do for a fresh file; until it is listed it takes a plain Ctrl+V, which a terminal reads as a raw `^V`.
+
+### Fixed
+
+- **The pop-up shows less that was not said**: a song or other voices in the room no longer appear in it as words while you speak, only a voice that stands clear of the room does, and the first words of a phrase wait for a little more sound (1.2 seconds in place of 0.8). What is typed is the same.
+- **Dictation in a noisy room is no longer lost**: with a fan, an air conditioner, a copier or other voices behind you, the app could take your speech for the room, end the yap after three seconds and type nothing. A voice is now told from the noise by its pitch, so it is heard when it is only a little louder.
+- **A graphics error no longer silences the app**: when the graphics chip failed once, even by another program's fault, every yap after it lost its words until the app was restarted. The speech model is now loaded again at once and reads the same recording, so nothing is lost.
+- **An earbud's tap ends a yap on a Mac**: while an app records, macOS 14 and later turn the tap of some AirPods and Beats into a mute gesture, and Tap to Yap had not asked for it, so the second tap brought up Apple's message that the app does not support it. That tap now ends the yap, however the yap began and with the earbud tap on or off, and the next yap hears you again.
+- **Quick shortcuts no longer open the microphone on a Mac**: Command+C then Command+V, or two Command+clicks, within 0.4 seconds counted as a double-tap of Command, and one shortcut ended a yap. The app now reads how many key presses and clicks macOS has counted, never which, each time a modifier key moves: if the count moved, it was no tap. A real double-tap is as quick as before and needs no new permission.
+- **A long words list no longer loses its first words**: Whisper keeps only the last 223 tokens of its prompt, and sixty everyday names and tools came to 225, so the cut took the top of `words.jsonl`, the words the README says to put first. The prompt now lists them last first, so a cut takes the words at the bottom of the 60 instead. The same holds for a server engine that cuts the same way.
+- **niri: the words land only in the window the yap started in**: the start-window guard asked only Hyprland and Sway which window has focus, so on niri a yap typed into whichever window had focus when it ended. It now asks niri (`niri msg --json focused-window`) too.
+- **KDE Plasma: the paste verdict works**: KWin offers the standard data-control protocol (`ext`) and not the wlroots one, so the app fell back to `wl-copy` and could not tell a paste from nothing; it now serves the clipboard offer over either, and a paste that went nowhere is told as such on KDE too.
+- **`task test-land` is back**: one entry that runs the whole unit suite within a time budget and prints one verdict line (`test-tier: ok ...`, red, or over budget), which the merge pipeline reads; the release had dropped it, so changes went in without a test run.
+
+### Security
+
+- **The pop-up says where your voice goes**: while a server reads your yaps, the line of words names it, and so do the settings; if a server only tidies your words, it is named once the yap is over. The settings and the README also say that the connection is not encrypted.
+- **A model file is checked before it is loaded**: a changed or damaged one is refused, by its checksum. If `engine.model` names a model of your own, put its sha256 in `engine.model_sha256`; the message prints it. The Mac app loads only the two models it knows.
+- **No other program can load its code into the Mac app** and so borrow the microphone and the typing you allowed it: it is signed with the hardened runtime. It also starts macOS's own helpers by their full path, and `listen`, which shows no window, does not run as the app.
+- **The release job's right to write is kept from the build**: the code of the dependencies runs in a job that can only read the repository.
+
+### Removed
+
+- **Enter no longer ends a yap**, on any system: a yap ends on a tap or after quiet, and the app never presses Enter after the paste. The `taptoyap sent` verb is gone, and so are the Home Manager module's Enter and keypad Enter binds; a bind of your own that still runs `taptoyap sent` now gets the usage line and exit 2, so remove it.
+
 ## [0.1.2] - 2026-12-22
 
 **Two security fixes. If you use 0.1.0 or 0.1.1, update.** On NixOS: `nix flake update taptoyap`

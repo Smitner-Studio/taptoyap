@@ -47,6 +47,9 @@ enum Msg {
         yap: u64,
         error: String,
     },
+    EndYap {
+        yap: u64,
+    },
 }
 
 /// How a capture hands audio to the core. Cloneable into the capture thread; `send` returns
@@ -65,6 +68,12 @@ impl AudioTx {
                 samples,
             })
             .is_ok()
+    }
+
+    /// The device was tapped: the yap it records for ends. One that is over, or listening for the
+    /// settings window, is left alone, so this never starts anything.
+    pub fn end(&self) {
+        let _ = self.tx.send(Msg::EndYap { yap: self.yap });
     }
 
     /// The device died mid-yap: the core reports it and ends the yap.
@@ -135,7 +144,9 @@ struct Yap {
     id: u64,
     guard: Option<Box<dyn CaptureGuard>>,
     samples: u64,
+    /// What is typed, and what the pop-up shows before that.
     phrases: Phrases,
+    shown: Phrases,
     /// When audio last arrived (wall clock: a stall is the one thing audio time cannot show).
     last_audio: Instant,
     /// Listening for the settings window: no state change, no click, no text, and no end of its
@@ -219,6 +230,11 @@ impl Core {
                 }
                 Msg::Hear(false) => self.end_hearing(),
                 Msg::Audio { yap, samples } => self.audio(yap, &samples),
+                Msg::EndYap { yap } => {
+                    if self.yap.as_ref().is_some_and(|y| y.id == yap && !y.hearing) {
+                        self.end_yap(State::Idle);
+                    }
+                }
                 Msg::CaptureFailed { yap, error } => {
                     if self.yap.as_ref().is_some_and(|y| y.id == yap) {
                         self.error(format!("capture: {error}"));
@@ -267,9 +283,9 @@ impl Core {
                 | Command::Reload
                 | Command::Settings
                 | Command::SettingsToggle
-                | Command::Sent
                 | Command::TapDown(_)
                 | Command::TapUp(_)
+                | Command::TapCancel
         ) {
             self.sink.triggered();
         }
@@ -278,6 +294,7 @@ impl Core {
             (Command::Settings | Command::SettingsToggle, _) => self.bus.publish(Event::Settings {
                 toggle: cmd == Command::SettingsToggle,
             }),
+            (Command::TapCancel, _) => self.tap.cancel(),
             // The binds are always installed; `trigger.super_double_tap` is what makes them count.
             (Command::TapDown(_) | Command::TapUp(_), _) if !self.cfg.trigger.super_double_tap => {}
             // A down can complete a pair too: an up that arrived before it was waiting.
@@ -304,8 +321,6 @@ impl Core {
                 }
             }
             (Command::Toggle, State::Listening) => self.end_yap(State::Idle),
-            (Command::Sent, State::Listening) => self.end_yap(State::Idle),
-            (Command::Sent, _) => {}
             (Command::Toggle, _) => {} // off: ignored
             (Command::On, State::Off) => self.set(State::Idle),
             (Command::On, _) => {}
@@ -364,6 +379,9 @@ impl Core {
             words: self.cfg.words.len(),
             skipped: self.cfg.words_skipped.len(),
             first_skip: self.cfg.words_skipped.first().cloned(),
+            earbud: cfg!(target_os = "macos")
+                && self.cfg.trigger.bluetooth_tap
+                && self.state != State::Off,
         }
     }
 
@@ -394,6 +412,7 @@ impl Core {
             guard: Some(guard),
             samples: 0,
             phrases: Phrases::default(),
+            shown: Phrases::shown(),
             last_audio: Instant::now(),
             hearing,
         });
@@ -425,6 +444,7 @@ impl Core {
         };
         let click = yap.samples <= guard;
         yap.phrases.push(samples, click);
+        yap.shown.push(samples, click);
         let (total, quiet) = (yap.samples, yap.phrases.quiet());
         let talking = yap.phrases.chunk_talking(samples.len());
         let hearing = yap.hearing;
@@ -438,7 +458,7 @@ impl Core {
             self.bus.publish(Event::Talking);
         }
         let words = match (self.yap.as_ref(), self.transcriber.as_mut()) {
-            (Some(yap), Some(t)) => t.feed(&yap.phrases),
+            (Some(yap), Some(t)) => t.feed(&yap.shown),
             _ => Default::default(),
         };
         if !words.sure.is_empty() || !words.tentative.is_empty() {

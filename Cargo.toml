@@ -1,6 +1,6 @@
 [package]
 name = "taptoyap"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Tap your earbud and yap; your words land in any app"
@@ -12,21 +12,47 @@ publish = false
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
-# transcribe.cpp (the library Hex and Handy run their models through); its -sys crate builds the
-# C++ with cmake. Vulkan is compiled in for Whisper on the GPU; Parakeet stays on the CPU.
-transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["vulkan"] }
+# The checksum of a model file, taken before it is loaded; in the lock already, through GPUI.
+sha2 = { version = "0.11", default-features = false }
 # The pop-up: a layer-shell overlay drawn by GPUI (the one UI toolkit: pop-up and settings window).
 gpui = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland"] }
-# The tray: StatusNotifierItem over D-Bus. async-io because GPUI already brings that runtime.
-ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
 # One ioctl (EVIOCGRAB), poll and the input_event layout: the whole evdev surface, no evdev crate.
 libc = "0.2"
 gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component"] }
-# The clipboard offer for a paste, served here so a read can be counted (data-control, wlroots
-# desks); both are in the lock already, through GPUI.
+
+# transcribe.cpp (the library Hex and Handy run their models through); its -sys crate builds the
+# C++ with cmake. The GPU backend compiled in is for Whisper; Parakeet stays on the CPU.
+[target.'cfg(target_os = "linux")'.dependencies]
+transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["vulkan"] }
+# The tray: StatusNotifierItem over D-Bus. async-io because GPUI already brings that runtime.
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
+# The clipboard offer for a paste, served here so a read can be counted (data-control, the wlr
+# and ext protocols); all three are in the lock already, through GPUI.
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
+# The paste key where the compositor has no virtual keyboard (GNOME, KDE): the desktop's own
+# remote-input permission, and KWin's focused window, over the D-Bus the tray already runs on. In the lock already, through
+# GPUI (the remote_desktop module imports a type from screencast, so both features are on).
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["metal"] }
+# Shaders compiled at run time: compiling them in the build needs Xcode's `metal`.
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSString", "NSDictionary", "NSValue", "NSGeometry", "NSArray"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFDate", "CFDictionary", "CFNumber", "CFString", "CFURL", "CFUserNotification"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std", "AudioQueue", "objc2-core-audio-types", "objc2-core-foundation"] }
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSEvent", "NSResponder", "NSGraphicsContext", "libc", "NSPasteboard", "NSWorkspace", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "NSColor", "NSGraphics", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl"] }
+raw-window-handle = "0.6"
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "objc2", "CGDirectDisplay", "CGEvent", "CGEventTypes", "CGRemoteOperation", "CGEventSource"] }
+objc2-media-player = { version = "0.3", default-features = false, features = ["std", "block2", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent"] }
 
 # Three restriction lints, picked one by one (never the whole group): an unsafe block says why it
 # is safe, and no debug print or placeholder reaches main.

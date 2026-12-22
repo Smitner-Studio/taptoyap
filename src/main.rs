@@ -1,9 +1,8 @@
-//! `taptoyap run | open | toggle | status | on | off | reload | settings | sent | tap down|up | listen | words`.
+//! `taptoyap run | open | toggle | status | on | off | reload | settings | tap down|up | listen | words`.
 //! Exit codes: 0 done, 1 failed, 2 usage.
 
-use std::fs::File;
 use std::io::Read;
-use std::os::fd::FromRawFd;
+use std::os::fd::IntoRawFd;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicI32, Ordering};
 use taptoyap::config::{self, Config};
@@ -15,7 +14,7 @@ use taptoyap::ui::sounds;
 use taptoyap::words;
 use taptoyap::{Error, Result, capture, transcribe, trigger, ui};
 
-const USAGE: &str = "usage: taptoyap run | open | toggle | status | on | off | reload | settings | sent | tap down|up | listen | words | --version";
+const USAGE: &str = "usage: taptoyap run | open | toggle | status | on | off | reload | settings | tap down|up | listen | words | --version";
 
 fn main() -> ExitCode {
     let arg = std::env::args().nth(1);
@@ -25,10 +24,17 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some("run") => run(),
+        // How macOS starts the app: opened, with no verb.
+        None if taptoyap::bundled() => run(),
+        // It shows no window. As the app it would hear with the app's permission, for whichever
+        // program started it.
+        Some("listen") if taptoyap::signed_as_app() => Err(Error::new(
+            "the Mac app does not listen unseen; use a yap, or `cargo run -- listen` in a terminal",
+        )),
         Some("listen") => listen(),
         Some("open") => open(),
         Some("words") if std::env::args().len() == 2 => words(),
-        Some(verb @ ("toggle" | "status" | "on" | "off" | "reload" | "settings" | "sent")) => {
+        Some(verb @ ("toggle" | "status" | "on" | "off" | "reload" | "settings")) => {
             // The verbs are Command's own names.
             let cmd = verb.parse::<Command>().expect("verb checked above");
             client(cmd)
@@ -55,6 +61,10 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("taptoyap: {e}");
+            #[cfg(target_os = "macos")]
+            if arg.is_none() {
+                taptoyap::start_failed(&e);
+            }
             ExitCode::FAILURE
         }
     }
@@ -94,9 +104,15 @@ fn run() -> Result<()> {
     // A stop (systemd's, a logout, a newer instance) takes the same road as the tray's Quit.
     let (wake, inbox) = std::sync::mpsc::channel();
     let (quit, h) = (wake.clone(), handle.clone());
+    #[cfg(target_os = "macos")]
+    let typist = typing.clone();
     on_interrupt(move || {
         // Blocks until the yap that was running has handed its text over.
         h.send(Command::Off);
+        // AppKit ends the process when the UI quits, so `ui::start` never returns to the wait
+        // below: a quit there waits for the typist first.
+        #[cfg(target_os = "macos")]
+        typist.settle(control::QUIT_WAIT);
         let _ = quit.send(ui::Wake::Quit);
     })?;
     trigger::start(&cfg, &handle, &bus);
@@ -129,21 +145,18 @@ extern "C" fn on_signal(_: i32) {
 /// Run `first` on the first SIGINT, SIGTERM or SIGHUP; a second one exits at once. The handler
 /// only writes a byte to a pipe and a thread blocks reading it, so a signal waits on nothing.
 fn on_interrupt(first: impl FnOnce() + Send + 'static) -> Result<()> {
-    let mut fds = [0; 2];
-    // SAFETY: pipe2 fills the two ints; fcntl and signal take no memory of ours.
-    let mut pipe = unsafe {
-        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+    let (mut pipe, poke) = std::io::pipe()?;
+    let poke = poke.into_raw_fd();
+    // SAFETY: fcntl and signal take no memory of ours.
+    unsafe {
         // A full pipe must not block the handler.
-        libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK);
-        SIGNAL_FD.store(fds[1], Ordering::Relaxed);
+        libc::fcntl(poke, libc::F_SETFL, libc::O_NONBLOCK);
+        SIGNAL_FD.store(poke, Ordering::Relaxed);
         let handler = on_signal as extern "C" fn(i32) as libc::sighandler_t;
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             libc::signal(sig, handler);
         }
-        File::from_raw_fd(fds[0])
-    };
+    }
     std::thread::spawn(move || {
         let (mut first, mut byte) = (Some(first), [0u8]);
         while pipe.read_exact(&mut byte).is_ok() {
@@ -219,12 +232,13 @@ fn open() -> Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command as Proc, Stdio};
     const UNIT: &str = "taptoyap.service";
-    let has_service = Proc::new("systemctl")
-        .args(["--user", "cat", UNIT])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let has_service = cfg!(target_os = "linux")
+        && Proc::new("systemctl")
+            .args(["--user", "cat", UNIT])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
     let how = control::open(&control::socket_path()?, has_service, |how| match how {
         control::Opened::Service => {
             let status = Proc::new("systemctl")
@@ -260,8 +274,8 @@ fn open() -> Result<()> {
 fn client(cmd: Command) -> Result<()> {
     let path = control::socket_path()?;
     if cmd.is_bind() {
-        // A bind runs `sent` on every Enter and `tap` on every Super, app or no app: it sends
-        // and goes, and no app is not worth a message.
+        // A bind runs `tap` on every Super, app or no app: it sends and goes, and no app is not
+        // worth a message.
         return control::send(&path, cmd);
     }
     match control::request(&path, cmd)? {

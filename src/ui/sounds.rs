@@ -2,7 +2,7 @@
 //!
 //! Synthesized here (a sine with a 1 ms rise and a fast fall, about -20 dBFS, 48 kHz mono
 //! 16-bit), so nothing is bundled or fetched and there is no licence to carry. Written once at
-//! start under `$XDG_RUNTIME_DIR` and played with `pw-play`, a process with no window, so a click
+//! start under `$XDG_RUNTIME_DIR` and played with `pw-play` (`afplay` on macOS), a process with no window, so a click
 //! never takes focus. A click is a courtesy: a missing player or sink never fails a yap.
 //!
 //! The listening click plays on `Event::CaptureStarted`, when the microphone has really begun
@@ -11,6 +11,7 @@
 //! click is not heard as words or as the yap still going.
 
 use crate::capture::wav;
+use crate::control;
 use crate::event::{Bus, Event, State};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -93,8 +94,14 @@ fn render(dir: &Path) -> std::io::Result<()> {
 
 fn play(file: PathBuf) {
     std::thread::spawn(move || {
-        let Ok(mut child) = Command::new("pw-play")
-            .args(["--media-role=Notification"])
+        let mut player = if cfg!(target_os = "macos") {
+            Command::new("/usr/bin/afplay")
+        } else {
+            let mut player = Command::new("pw-play");
+            player.arg("--media-role=Notification");
+            player
+        };
+        let Ok(mut child) = player
             .arg(file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -127,7 +134,7 @@ fn cue_when(on: &mut bool, event: &Event) -> Option<Cue> {
 /// Play the clicks for the bus's events, on a thread of their own, while `sounds.clicks` is on
 /// (`clicks` at start, then each `Event::Config`). Does nothing if the files cannot be written.
 pub fn start(bus: &Bus, clicks: bool) {
-    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+    let Some(runtime) = control::runtime_dir() else {
         return;
     };
     let dir = PathBuf::from(runtime).join("taptoyap-clicks");

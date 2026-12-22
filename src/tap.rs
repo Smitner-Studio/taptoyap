@@ -41,6 +41,12 @@ impl Tap {
         self.settle(ms, listening)
     }
 
+    /// Another key took part: forget every press and tap so far. Only macOS says so; elsewhere the
+    /// bind leaves out the `up`.
+    pub fn cancel(&mut self) {
+        (self.downs, self.ups, self.taps) = Default::default();
+    }
+
     /// Pair ups with downs, oldest up first, and taps with each other. Stops at the first toggle,
     /// since `listening` is then stale; what is left pairs on the next event.
     fn settle(&mut self, stamp: u64, listening: bool) -> bool {

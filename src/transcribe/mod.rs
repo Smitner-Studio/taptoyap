@@ -6,6 +6,7 @@
 //! of a `Transcriber`, the only thing that calls it: the preview drives the pop-up, the final
 //! reading is the text that is typed.
 
+mod checksum;
 mod said;
 mod server;
 mod stub;

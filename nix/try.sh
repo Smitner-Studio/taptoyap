@@ -2,7 +2,7 @@
 # task try: run BIN (`taptoyap run`) in the foreground, pausing an installed Tap to Yap meanwhile.
 #
 # The binds are not touched. The Home Manager module's Hyprland binds run the installed
-# `taptoyap tap down|up` and `taptoyap sent`, which talk to whichever instance owns
+# `taptoyap tap down|up`, which talks to whichever instance owns
 # `$XDG_RUNTIME_DIR/taptoyap.sock`: with the installed service paused, that is this one. Without
 # those binds (no module, another compositor) this says what to bind.
 #
@@ -80,7 +80,7 @@ fi
 
 # Without the module's binds nothing here reaches the app from a key: say what to bind.
 if ! { [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && hyprctl binds -j 2> /dev/null | grep -q 'taptoyap: '; }; then
-  echo "try: no Tap to Yap binds found; bind Super's press to 'taptoyap tap down', its release to 'taptoyap tap up' and Enter to 'taptoyap sent' (the installed taptoyap, or $bin)"
+  echo "try: no Tap to Yap binds found; bind Super's press to 'taptoyap tap down' and its release to 'taptoyap tap up' (the installed taptoyap, or $bin)"
 fi
 
 # Each reading (place, length, peak, text) is traced, and kept in a log on the runtime tmpfs

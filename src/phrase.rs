@@ -2,21 +2,24 @@
 //! on the core's thread over every chunk, with no model and no I/O.
 //!
 //! The idea and the numbers are Hex's (`pause_segmenter.rs`, MIT): 20 ms frames; an energy floor
-//! that drops at once and rises 3 dB a second; speech is 12 dB over the floor. A phrase is sealed
+//! that drops at once and rises 3 dB a second; speech is 12 dB over the floor, or 4 dB if it is voiced,
+//! so a fan or a copier behind the speaker does not hide the words. A phrase is sealed
 //! on the first frame that is not speech after a 400 ms pause, never inside the next word, or at
 //! 8 s in the middle of the longest pause (over 40 ms) of its last two seconds, else at the
 //! quietest frame there. The engines read each phrase whole.
 //!
-//! A piece is words only if it holds a run of speech of at least `MIN_RUN` (260 ms, small gaps
+//! A piece is words only if it holds a run of speech of at least `Rule::run` (180 ms, small gaps
 //! bridged) above `SPEECH_MIN_DB` that is voiced in part: a vowel is periodic at a pitch, a breath
 //! or room noise is not, however loud and long, and a model fed them writes "Thank you." out of
 //! nothing. Short words alone are not read. A phrase is kept only up to
 //! its last run of talking (and a tick's length): what follows is not the speaker's.
 //!
+//! What the pop-up shows is judged apart (`Phrases::shown`), and more strictly: a song in the room that
+//! passes for a few words would stand there as finished words until the yap ends.
+//!
 //! The yap is quiet while the speaker is not talking: a run of speech of at least 100 ms (short
 //! words between long ones make it) not 20 dB or more under the yap's own words. Breath, clicks and
-//! a television that far under do not hold the yap open; sound within 20 dB does, until a tap or
-//! Enter.
+//! a television that far under do not hold the yap open; sound within 20 dB does, until a tap.
 
 use crate::capture::SAMPLE_RATE;
 use std::time::Duration;
@@ -27,8 +30,6 @@ const FLOOR_RISE_DB_PER_FRAME: f32 = 3.0 / 50.0;
 /// Absolute level speech must reach, so a very quiet room's relative floor cannot let breath pass.
 const SPEECH_MIN_DB: f32 = -55.0;
 const PAUSE_FRAMES: usize = 400 / 20;
-/// A run of speech this long makes a piece words (a cough, a breath or a click is shorter).
-const MIN_RUN: usize = 260 / 20;
 /// Non-speech frames bridged inside a run (the dips between syllables).
 const RUN_GAP: usize = 2;
 /// Audio kept from before the first speech, so an onset is not clipped.
@@ -42,8 +43,6 @@ const PITCH_LAGS: std::ops::RangeInclusive<usize> = 40..=267;
 /// normalized autocorrelation): clean vowels measure 0.7 to 1, a breath's noise 0.4 at most.
 const VOICED_MIN_R: f32 = 0.6;
 const VOICING_WINDOW: usize = 3 * FRAME;
-/// A run of speech needs this many voiced frames to be words (a short word has several).
-const VOICED_FRAMES: usize = 3;
 /// A run of speech this long, 100 ms, is talking for the end of the yap, not a click or a tick.
 const TALKING_RUN: usize = 5;
 /// Speech this far under the yap's own words is not the speaker (breath is 25 dB or more under).
@@ -51,10 +50,46 @@ const NEAR_WORDS_DB: f32 = 20.0;
 /// The mean of the yap's word levels is a plain average of its first frames, then slower.
 const WORDS_DB_FRAMES: usize = 50;
 
+/// What it takes to be words.
+struct Rule {
+    /// How far over the floor a voiced frame is speech.
+    voice_over_db: f32,
+    /// A run of speech this long makes a piece words (a cough, a breath or a click is shorter),
+    run: usize,
+    /// if this many of its frames are voiced (a short word has several),
+    voiced: usize,
+    /// and if its loudest frame is no further than this under the yap's loudest.
+    under_loudest_db: f32,
+}
+
+/// For the text that is typed. In a steady noise only the peaks of speech are 12 dB over it, too short
+/// to make a run, so a voiced frame needs less: noise itself has no pitch.
+const TYPED: Rule = Rule {
+    voice_over_db: 4.0,
+    run: 180 / 20,
+    voiced: 5,
+    under_loudest_db: f32::INFINITY,
+};
+/// For the words the pop-up shows as they are said: a voice that is faint, or fainter than the words
+/// before it (a song goes on when the speaker stops), waits for the final reading.
+const SHOWN: Rule = Rule {
+    voice_over_db: SPEECH_OVER_FLOOR_DB,
+    run: 260 / 20,
+    voiced: 3,
+    under_loudest_db: 8.0,
+};
+
+impl Default for Rule {
+    fn default() -> Rule {
+        TYPED
+    }
+}
+
 /// One yap's audio, judged: the phrases sealed so far, the open piece, and how long it has been
 /// quiet.
 #[derive(Default)]
 pub struct Phrases {
+    rule: Rule,
     /// Every sealed piece that holds words, in order.
     sealed: Vec<Vec<f32>>,
     piece: Vec<f32>,
@@ -67,6 +102,9 @@ pub struct Phrases {
     voiced_in_run: usize,
     gap: usize,
     best_run: usize,
+    /// The loudest word frame of this piece, and of the yap.
+    piece_db: Option<f32>,
+    loudest_db: Option<f32>,
     quiet_run: usize,
     any_speech: bool,
     /// Frames since the speaker last talked (since the start, if never).
@@ -77,6 +115,14 @@ pub struct Phrases {
 }
 
 impl Phrases {
+    /// The judge of what the pop-up shows.
+    pub fn shown() -> Phrases {
+        Phrases {
+            rule: SHOWN,
+            ..Default::default()
+        }
+    }
+
     /// Feed audio. `deaf` marks it as not speech however loud it is: the listening click, which
     /// must not read as words or as the end of the quiet, but is still kept, so no first word is
     /// lost to it.
@@ -89,10 +135,13 @@ impl Phrases {
         let whole = frames.len() * FRAME;
         for frame in frames {
             let level = db(frame);
-            let speech = self.is_speech(level) && !deaf;
+            let over = level - self.floor(level);
             self.piece.extend_from_slice(frame);
-            let voiced =
-                speech && voiced(&self.piece[self.piece.len().saturating_sub(VOICING_WINDOW)..]);
+            let loud = !deaf && level >= SPEECH_MIN_DB;
+            let voiced = loud
+                && over >= self.rule.voice_over_db
+                && voiced(&self.piece[self.piece.len().saturating_sub(VOICING_WINDOW)..]);
+            let speech = voiced || (loud && over >= SPEECH_OVER_FLOOR_DB);
             self.frames.push((level, speech, voiced));
             self.count(speech, voiced);
             self.quiet = if self.talking(speech, level) {
@@ -108,7 +157,7 @@ impl Phrases {
             }
             // The first frames of the next word still count as quiet: only a frame that is not
             // speech seals, or the word would be cut.
-            let paused = if self.best_run >= MIN_RUN {
+            let paused = if self.words() {
                 self.quiet
             } else {
                 self.quiet_run
@@ -130,7 +179,7 @@ impl Phrases {
 
     /// The open piece so far, if it holds words (for a tentative guess).
     pub fn open(&self) -> Option<&[f32]> {
-        (self.best_run >= MIN_RUN).then_some(&self.piece)
+        self.words().then_some(&self.piece)
     }
 
     /// How long the yap has been quiet: no run of words since this long ago.
@@ -152,10 +201,11 @@ impl Phrases {
 
     /// Close the open piece: kept as a phrase if it holds words, else dropped. Starts a new piece.
     fn seal(&mut self) {
-        let words = self.best_run >= MIN_RUN;
+        let words = self.words();
         let piece = std::mem::take(&mut self.piece);
         if words {
-            self.sealed.push(trimmed(piece, &self.frames));
+            self.sealed
+                .push(trimmed(piece, &self.frames, self.rule.voiced));
         }
         self.frames.clear();
         self.clear_counts();
@@ -179,10 +229,12 @@ impl Phrases {
         let rest = self.piece.split_off(at * FRAME);
         let rest_frames = self.frames.split_off(at);
         let first = std::mem::replace(&mut self.piece, rest);
-        let words = self.best_run >= MIN_RUN;
-        let first = trimmed(first, &self.frames);
+        let words = self.words();
+        let first = trimmed(first, &self.frames, self.rule.voiced);
         self.frames = rest_frames;
+        let piece_db = self.piece_db;
         self.clear_counts();
+        self.piece_db = piece_db;
         for i in 0..self.frames.len() {
             let (_, speech, voiced) = self.frames[i];
             self.count(speech, voiced);
@@ -197,12 +249,15 @@ impl Phrases {
     /// before the dictation is averaged out, then only frames near it do, so a loud sound cannot
     /// drag it up or a faint one down.
     fn talking(&mut self, speech: bool, level: f32) -> bool {
-        if speech && self.run >= MIN_RUN {
+        if speech && self.run >= self.rule.run {
             let mean = self.words_db.unwrap_or(level);
             if self.words_n < WORDS_DB_FRAMES || (level - mean).abs() <= NEAR_WORDS_DB {
                 self.words_n += 1;
                 let rate = self.words_n.min(WORDS_DB_FRAMES) as f32;
                 self.words_db = Some(mean + (level - mean) / rate);
+            }
+            for loudest in [&mut self.piece_db, &mut self.loudest_db] {
+                *loudest = Some(loudest.map_or(level, |db| db.max(level)));
             }
         }
         speech
@@ -212,11 +267,18 @@ impl Phrases {
                 .is_some_and(|mean| level >= mean - NEAR_WORDS_DB)
     }
 
+    /// Whether the open piece holds words.
+    fn words(&self) -> bool {
+        let near = |(piece, yap)| piece >= yap - self.rule.under_loudest_db;
+        self.best_run >= self.rule.run && self.piece_db.zip(self.loudest_db).is_none_or(near)
+    }
+
     fn clear_counts(&mut self) {
         self.run = 0;
         self.voiced_in_run = 0;
         self.gap = 0;
         self.best_run = 0;
+        self.piece_db = None;
         self.quiet_run = 0;
         self.any_speech = false;
     }
@@ -229,7 +291,7 @@ impl Phrases {
             self.gap = 0;
             self.run += 1;
             self.voiced_in_run += usize::from(voiced);
-            if self.voiced_in_run >= VOICED_FRAMES {
+            if self.voiced_in_run >= self.rule.voiced {
                 self.best_run = self.best_run.max(self.run);
             }
         } else {
@@ -242,30 +304,31 @@ impl Phrases {
         }
     }
 
-    fn is_speech(&mut self, db: f32) -> bool {
+    /// The level of the room, `db` being the newest frame's.
+    fn floor(&mut self, db: f32) -> f32 {
         let floor = match self.floor_db {
             None => db,
             Some(f) if db < f => db,
             Some(f) => f + FLOOR_RISE_DB_PER_FRAME,
         };
         self.floor_db = Some(floor);
-        db >= SPEECH_MIN_DB && db >= floor + SPEECH_OVER_FLOOR_DB
+        floor
     }
 }
 
 /// `piece` without what follows its last run of talking (`TALKING_RUN` of speech, small gaps
-/// bridged, with `VOICED_FRAMES` voiced in it), but for a tick's length. A piece is words or not as
+/// bridged, with `min_voiced` frames of it voiced), but for a tick's length. A piece is words or not as
 /// a whole and is then read whole, so a click, a breath or an earbud's thump that rides on real
-/// words (the tap or Enter that ends the yap comes within the pause that seals it) is read with
+/// words (the tap that ends the yap comes within the pause that seals it) is read with
 /// them, and the model writes "Okay." or "Thank you." for it. A sound with no pitch, however long
 /// and loud, is not talking here, as it is not words.
-fn trimmed(mut piece: Vec<f32>, frames: &[(f32, bool, bool)]) -> Vec<f32> {
+fn trimmed(mut piece: Vec<f32>, frames: &[(f32, bool, bool)], min_voiced: usize) -> Vec<f32> {
     let (mut run, mut voiced, mut gap, mut end) = (0, 0, 0, None);
     for (i, &(_, speech, is_voiced)) in frames.iter().enumerate() {
         if speech {
             (run, gap) = (run + 1, 0);
             voiced += usize::from(is_voiced);
-            if run >= TALKING_RUN && voiced >= VOICED_FRAMES {
+            if run >= TALKING_RUN && voiced >= min_voiced {
                 end = Some(i + 1);
             }
         } else {
@@ -480,7 +543,7 @@ mod tests {
 
     #[test]
     fn the_sound_that_ends_the_yap_is_not_read_with_the_last_words() {
-        // The yap ends while the last piece is still open (a tap or Enter within 400 ms of the last
+        // The yap ends while the last piece is still open (a tap within 400 ms of the last
         // word): the piece holds words, so it is read whole, and a model told to read a click
         // writes "Okay." or "Thank you." for it.
         for (name, ending) in endings() {
@@ -637,6 +700,55 @@ mod tests {
                 "breath at {amp} is not read as words"
             );
         }
+    }
+
+    #[test]
+    fn a_faint_voice_is_typed_but_not_shown_and_a_clear_one_is_both() {
+        for (level, shown) in [(0.5, 0), (2.0, 1)] {
+            // It rises in the middle, as speech does.
+            let words = [voice(700), tone(200, 0.35), voice(700)].concat();
+            let words = words.into_iter().zip(blow(1600, 0.02));
+            let words = words.map(|(v, n)| level * v + n).collect();
+            let audio = [blow(1000, 0.02), words, blow(1000, 0.02)];
+            let (mut typed, mut seen) = (Phrases::default(), Phrases::shown());
+            run(&mut typed, &audio);
+            run(&mut seen, &audio);
+            assert_eq!((typed.speech().len(), seen.speech().len()), (1, shown));
+        }
+    }
+
+    #[test]
+    fn a_song_that_goes_on_after_the_speaker_is_not_shown() {
+        // The voice rises and falls as speech does; the song is 14 dB under it.
+        let words = || [tone(300, 0.1), tone(200, 0.25), tone(300, 0.1)].concat();
+        let song = [tone(300, 0.02), tone(200, 0.05), tone(300, 0.02)].concat();
+        let mut seen = Phrases::shown();
+        let audio = [room(300), words(), room(600), words(), room(600), song];
+        run(&mut seen, &audio);
+        assert_eq!(seen.sealed().len(), 2, "both phrases of the voice");
+        assert!(seen.open().is_none(), "the song");
+    }
+
+    #[test]
+    fn a_voice_less_than_12_db_over_a_steady_noise_is_words_and_the_noise_alone_is_not() {
+        let fan = |ms| blow(ms, 0.02);
+        let mut seg = Phrases::default();
+        let words = voice(2000)
+            .into_iter()
+            .zip(fan(2000))
+            .map(|(v, n)| 0.6 * v + n);
+        run(&mut seg, &[fan(1000), words.collect(), fan(300)]);
+        assert!(seg.open().is_some_and(|p| p.len() >= 2000 * MS));
+        assert!(
+            seg.quiet() <= Duration::from_millis(320),
+            "{:?}",
+            seg.quiet()
+        );
+
+        let mut seg = Phrases::default();
+        run(&mut seg, &[fan(6000)]);
+        assert!(seg.quiet() >= Duration::from_millis(5900));
+        assert!(seg.speech().is_empty());
     }
 
     #[test]

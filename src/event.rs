@@ -47,6 +47,8 @@ pub enum Paste {
     Landed,
     /// They did not land and are on the clipboard.
     Unpasted,
+    /// The same, because the desktop does not let this app type: the sentence says why.
+    Refused(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq)]

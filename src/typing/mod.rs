@@ -8,12 +8,11 @@
 //! work is behind `Desk` (`desk.rs`).
 //!
 //! - One paste per yap: the core hands over the whole text once the yap is over.
-//! - Enter: never pressed, whatever ended the yap. In a terminal it would run words nobody has read.
 //! - Modifiers: a paste waits 250 ms after the last trigger, so a Super still
 //!   held from the double tap cannot turn the paste into Super+Ctrl+V. Release itself cannot be
 //!   read (no keyboard access, by design); the compositor bind fires on release, and the
 //!   trigger reaches the core right after it.
-//! - Start window: with `only_start_window` on a compositor that tells (Hyprland, Sway), the text
+//! - Start window: with `only_start_window` on a desktop that tells (Hyprland, Sway, niri, KDE), the text
 //!   lands only while the window the yap started in has focus, and waits otherwise, which the
 //!   pop-up says (`Paste::Waiting`). Text still waiting 10 s after the yap ended goes to the
 //!   clipboard, with an error and `Paste::Unpasted`.
@@ -23,10 +22,21 @@
 //!   is done or given up; `TypingSink::settle` waits for that, so quitting cannot cut a paste
 //!   short.
 
+#[cfg(target_os = "linux")]
 mod desk;
+#[cfg(target_os = "linux")]
+mod kwin;
+#[cfg(target_os = "linux")]
+mod portal;
+#[cfg(target_os = "linux")]
 mod serve;
 
+#[cfg(target_os = "macos")]
+use crate::macos::Desk as SessionDesk;
+#[cfg(target_os = "linux")]
 pub use desk::WaylandDesk;
+#[cfg(target_os = "linux")]
+use desk::WaylandDesk as SessionDesk;
 
 use crate::Result;
 use crate::config::{PasteKey, TypingConfig};
@@ -114,6 +124,11 @@ pub trait Desk: Send {
     }
     /// Send Ctrl+V, or Ctrl+Shift+V, to `window` (the id `focused` reported) when known.
     fn paste(&mut self, shift: bool, window: Option<&str>) -> Result<()>;
+    /// Why the last paste key was not sent, for the pop-up, when the desktop does not let this
+    /// app type.
+    fn refused(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 const AFTER_TRIGGER: Duration = Duration::from_millis(250);
@@ -133,12 +148,14 @@ const TERMINALS: &[&str] = &[
     "org.gnome.console",
     "org.gnome.ptyxis",
     "urxvt",
-    "studio.smitner.dropdown",
 ];
 
 /// The name a person knows an app by, from its window class: the last dotted part
-/// (`org.mozilla.firefox` is `firefox`).
+/// (`org.mozilla.firefox` is `firefox`). macOS gives the name itself, dots and all (`zoom.us`).
 fn app_name(class: &str) -> &str {
+    if cfg!(target_os = "macos") {
+        return class;
+    }
     class.rsplit('.').next().unwrap_or(class)
 }
 
@@ -323,7 +340,7 @@ impl<D: Desk> Typist<D> {
                 (self.report)(format!("typing: {e}"));
                 self.rescue(&text);
                 self.waiting = false;
-                (self.paste)(Paste::Unpasted);
+                (self.paste)(self.desk.refused().map_or(Paste::Unpasted, Paste::Refused));
             }
         }
     }
@@ -376,7 +393,7 @@ impl TypingSink {
         let told = bus.clone();
         let report: Box<dyn Fn(String) + Send> = Box::new(move |e| bus.publish(Event::Error(e)));
         let paste: Box<dyn Fn(Paste) + Send> = Box::new(move |p| told.publish(Event::Paste(p)));
-        let (sink, worker) = Self::spawn(WaylandDesk::default(), report, paste);
+        let (sink, worker) = Self::spawn(SessionDesk::default(), report, paste);
         watch(worker, || {
             eprintln!("taptoyap: the typing thread panicked, so no words could be typed");
             std::process::exit(1);
@@ -487,6 +504,8 @@ mod tests {
         reads_on_paste: bool,
         /// The next paste fails.
         fail_paste: bool,
+        /// Why, when the desktop does not let the app type.
+        refused: Option<&'static str>,
         /// The desk panics when asked for the focused window.
         panic_on_focus: bool,
     }
@@ -533,6 +552,9 @@ mod tests {
         }
         fn reads(&mut self) -> Option<u32> {
             self.0.lock().unwrap().reads
+        }
+        fn refused(&self) -> Option<&'static str> {
+            self.0.lock().unwrap().refused
         }
     }
 
@@ -690,14 +712,19 @@ mod tests {
     #[test]
     fn a_class_in_typing_terminals_gets_ctrl_shift_v_and_another_still_gets_ctrl_v() {
         let t0 = Instant::now();
-        let cfg = TypingConfig {
+        let listed = TypingConfig {
             terminals: vec!["Studio.Dropdown".into()],
             ..TypingConfig::default()
         };
-        for (class, shift) in [("studio.dropdown", true), ("firefox", false)] {
+        // A dropdown terminal's class is no built-in: unlisted it takes Ctrl+V, listed Ctrl+Shift+V.
+        for (class, shift, cfg) in [
+            ("studio.dropdown", true, listed.clone()),
+            ("studio.dropdown", false, TypingConfig::default()),
+            ("firefox", false, listed),
+        ] {
             let fake = Fake::default();
             fake.0.lock().unwrap().focus = win("w", class);
-            let mut t = typist(&fake, cfg.clone(), t0);
+            let mut t = typist(&fake, cfg, t0);
             t.begin();
             t.end("ls".into(), ms(t0, 0));
             t.tick(ms(t0, 0));
@@ -766,6 +793,7 @@ mod tests {
         assert_eq!(w.pastes, [Paste::Waiting("firefox".into()), Paste::Landed]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_app_is_named_by_the_last_part_of_its_class() {
         assert_eq!(app_name("org.mozilla.firefox"), "firefox");
@@ -816,10 +844,10 @@ mod tests {
         t.end("into the void".into(), t0);
         t.tick(ms(t0, 0));
         t.tick(ms(t0, 400));
-        {
-            let w = fake.0.lock().unwrap();
-            assert!(w.reports.is_empty(), "still within the time an app gets");
-        }
+        assert!(
+            fake.0.lock().unwrap().reports.is_empty(),
+            "still within the time an app gets"
+        );
         t.tick(ms(t0, 900));
         t.tick(ms(t0, 2_000));
         let w = fake.0.lock().unwrap();
@@ -945,6 +973,23 @@ mod tests {
         assert_eq!(w.clipboard, Some(held("send this")));
         assert_eq!(w.reports.len(), 1);
         assert_eq!(w.pastes, [Paste::Unpasted]);
+    }
+
+    #[test]
+    fn a_desktop_that_does_not_let_the_app_type_is_named_and_the_words_wait_on_the_clipboard() {
+        let (fake, t0) = (Fake::default(), Instant::now());
+        {
+            let mut w = fake.0.lock().unwrap();
+            w.fail_paste = true;
+            w.refused = Some("Not allowed to type.");
+        }
+        let mut t = typist(&fake, TypingConfig::default(), t0);
+        t.begin();
+        t.end("send this".into(), t0);
+        t.tick(ms(t0, 0));
+        let w = fake.0.lock().unwrap();
+        assert_eq!(w.pastes, [Paste::Refused("Not allowed to type.")]);
+        assert_eq!(w.clipboard, Some(held("send this")));
     }
 
     #[test]

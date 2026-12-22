@@ -112,6 +112,17 @@ fn toggle_and_status_over_the_socket() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn status_says_that_the_earbud_tap_is_wanted_on_macos_until_the_app_is_off() {
+    let says = |reply: Reply| reply.to_string().contains(" earbud=on");
+    let wanted = "[trigger]\nbluetooth_tap = true";
+    let (handle, _events, _, _) = start(&text(wanted), 1000);
+    assert_eq!(says(handle.status()), cfg!(target_os = "macos"));
+    assert!(!says(handle.send(Command::Off)));
+    let (handle, _events, _, _) = start(&text("[trigger]\nbluetooth_tap = false"), 1000);
+    assert!(!says(handle.status()));
+}
+
 /// A stand-in instance in a fresh runtime directory. It takes one command and hands its line to
 /// the test; it answers `reply` only if the test sends on the returned sender, and just closes
 /// if that sender is dropped. Returns the directory (`XDG_RUNTIME_DIR` for a client), the line
@@ -137,6 +148,7 @@ fn stand_in(name: &str, reply: &'static str) -> (PathBuf, Receiver<String>, Send
 
 /// Wait for `child` to end within the hang ceiling; a child still running is killed and fails
 /// the test.
+#[cfg(target_os = "linux")]
 fn ends_in_time(child: &mut std::process::Child) -> std::process::ExitStatus {
     let start = std::time::Instant::now();
     loop {
@@ -152,6 +164,7 @@ fn ends_in_time(child: &mut std::process::Child) -> std::process::ExitStatus {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_bind_verb_sends_and_goes_without_waiting_for_the_reply() {
     // The instance takes the command and answers nothing until the test lets it: a core that is
@@ -208,6 +221,7 @@ fn lock_holder_child() {
     std::thread::sleep(CEILING * 3);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_newest_instance_replaces_the_one_running() {
     use std::io::{BufRead, BufReader};
@@ -240,20 +254,6 @@ fn quiet_ends_the_yap() {
     let typed = sink.0.lock().unwrap().clone();
     assert_eq!(typed.len(), 1, "{typed:?}");
     assert!(typed[0].starts_with("<end:word1 word2 word3"), "{typed:?}");
-}
-
-#[test]
-fn enter_ends_the_yap_and_only_the_text_goes_out() {
-    let (handle, events, sink, _) = start(&text(""), 1000);
-    // No yap running: Enter does nothing.
-    assert!(matches!(handle.send(Command::Sent), Reply::Ok(s) if s.state == State::Idle));
-    assert!(sink.0.lock().unwrap().is_empty());
-    assert_eq!(state_of(handle.toggle()), State::Listening);
-    wait_for(&events, |e| matches!(e, Event::Words(_)));
-    assert_eq!(state_of(handle.send(Command::Sent)), State::Idle);
-    let typed = sink.0.lock().unwrap().clone();
-    assert_eq!(typed.len(), 1, "{typed:?}");
-    assert!(typed[0].starts_with("<end:word1 word2"), "{typed:?}");
 }
 
 #[test]

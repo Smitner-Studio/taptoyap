@@ -28,13 +28,13 @@
       advisory-db,
     }:
     let
-      # Linux first (Wayland only). Other platforms come with contributors.
-      systems = [
+      # Linux first (Wayland only). macOS has a dev shell and no package yet.
+      linux = [
         "x86_64-linux"
         "aarch64-linux"
       ];
-      forAllSystems =
-        f:
+      forSystems =
+        systems: f:
         nixpkgs.lib.genAttrs systems (
           system:
           f (
@@ -44,6 +44,8 @@
             }
           )
         );
+      forLinux = forSystems linux;
+      forDev = forSystems (linux ++ [ "aarch64-darwin" ]);
       # The one toolchain pin: rust-toolchain.toml.
       toolchainFor = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
       # What the transcribe.cpp build needs (its -sys crate runs cmake): the Vulkan loader and
@@ -78,7 +80,7 @@
       };
     in
     {
-      packages = forAllSystems (
+      packages = forLinux (
         pkgs:
         let
           craneLib = (crane.mkLib pkgs).overrideToolchain toolchainFor;
@@ -181,10 +183,14 @@
         }
       );
 
-      devShells = forAllSystems (
+      # On macOS the frameworks come with the compiler and the shaders are compiled at run time, so
+      # the shell needs cmake and no Xcode.
+      devShells = forDev (
         pkgs:
         let
           ui = uiNative pkgs;
+          inherit (pkgs.stdenv.hostPlatform) isLinux;
+          inherit (pkgs.lib) optionals;
         in
         {
           default = pkgs.mkShell {
@@ -197,13 +203,15 @@
               pkgs.jq
               pkgs.nixfmt
               pkgs.shellcheck
+            ]
+            ++ optionals isLinux [
               pkgs.wl-clipboard
               pkgs.wtype
               pkgs.pipewire
             ]
-            ++ nativeDeps pkgs;
-            buildInputs = nativeLibs pkgs ++ ui.build;
-            inherit (nativeEnv) TRANSCRIBE_CMAKE_ARGS;
+            ++ (if isLinux then nativeDeps pkgs else [ pkgs.cmake ]);
+            buildInputs = optionals isLinux (nativeLibs pkgs ++ ui.build);
+            TRANSCRIBE_CMAKE_ARGS = if isLinux then nativeEnv.TRANSCRIBE_CMAKE_ARGS else null;
             # What `task lint` audits Cargo.lock against, and the day the pin was taken.
             ADVISORY_DB = "${advisory-db}";
             ADVISORY_DB_DATE =
@@ -214,7 +222,7 @@
             # `cargo run` here finds the default engine's model (Whisper) only, and the libraries
             # GPUI opens at run time; `task try` runs the packaged build, which carries both.
             TAPTOYAP_MODEL_DIR = (import ./nix/models.nix { inherit pkgs; }).devDir;
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath ui.runtime;
+            LD_LIBRARY_PATH = if isLinux then pkgs.lib.makeLibraryPath ui.runtime else null;
           };
         }
       );
@@ -222,6 +230,6 @@
       nixosModules.default = import ./nix/nixos-module.nix self;
       homeManagerModules.default = import ./nix/hm-module.nix self;
 
-      formatter = forAllSystems (pkgs: pkgs.nixfmt);
+      formatter = forDev (pkgs: pkgs.nixfmt);
     };
 }

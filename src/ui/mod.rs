@@ -10,15 +10,22 @@
 mod card;
 mod full;
 mod line;
+pub mod mark;
+#[cfg(target_os = "linux")]
 mod pointer;
 mod popup;
 mod settings;
 pub mod sounds;
+#[cfg(target_os = "linux")]
 mod tray;
 
 use crate::config::Config;
 use crate::core::Handle;
 use crate::event::Event;
+#[cfg(target_os = "macos")]
+use crate::macos::pointer;
+#[cfg(target_os = "linux")]
+use gpui::{WindowKind, layer_shell::LayerShellOptions};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
@@ -26,6 +33,12 @@ use std::sync::mpsc::{Receiver, Sender};
 pub enum Wake {
     Event(Event),
     Quit,
+}
+
+/// How full a meter stands at an `Event::Level`, 0.0 to 1.0. It spans the levels the phrase judge
+/// works in: -50 dBFS is empty, 40 dB above that is full.
+pub fn level(rms: f32) -> f32 {
+    ((20.0 * rms.max(1e-6).log10() + 50.0) / 40.0).clamp(0.0, 1.0)
 }
 
 /// Called once at start of `taptoyap run`, after the control socket serves. Blocks the main
@@ -41,6 +54,9 @@ pub fn start(
     tray_events: Receiver<Event>,
     popup_events: Receiver<Event>,
 ) {
+    #[cfg(target_os = "macos")]
+    crate::macos::menu_bar::start(handle.clone(), tray_events, cfg.ui.tray);
+    #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
         eprintln!("taptoyap: no Wayland display, running without the pop-up and the tray");
         // Nothing reads the events here, and unread they would queue for good.
@@ -48,6 +64,7 @@ pub fn start(
         while !matches!(inbox.recv(), Ok(Wake::Quit) | Err(_)) {}
         return;
     }
+    #[cfg(target_os = "linux")]
     tray::start(handle.clone(), tray_events, wake.clone(), cfg.ui.tray);
     // One inbox for everything that wakes the pop-up, so its thread can block on it.
     std::thread::spawn(move || {
@@ -58,4 +75,41 @@ pub fn start(
         }
     });
     popup::run(inbox, Arc::new(cfg.clone()), handle.clone());
+}
+
+/// Whether the pop-up floats over everything and never takes the keyboard: everywhere but on a
+/// Wayland compositor without layer-shell (GNOME).
+fn overlay() -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::wl::globals().layer_shell;
+    #[cfg(target_os = "macos")]
+    true
+}
+
+/// A layer surface where the compositor has layer-shell, an ordinary window where it has none
+/// (GNOME), which sits where the compositor puts it and floats over nothing.
+#[cfg(target_os = "linux")]
+fn kind(layer: LayerShellOptions) -> WindowKind {
+    pick(overlay(), layer)
+}
+
+#[cfg(target_os = "linux")]
+fn pick(layer_shell: bool, layer: LayerShellOptions) -> WindowKind {
+    if layer_shell {
+        WindowKind::LayerShell(layer)
+    } else {
+        WindowKind::Normal
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_desktop_without_layer_shell_gets_an_ordinary_window() {
+        let layer = LayerShellOptions::default;
+        assert!(matches!(pick(false, layer()), WindowKind::Normal));
+        assert!(matches!(pick(true, layer()), WindowKind::LayerShell(_)));
+    }
 }

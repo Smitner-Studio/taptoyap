@@ -1,10 +1,10 @@
-//! The control protocol: `taptoyap toggle|status|on|off|reload|settings|sent|tap down|tap up` against the
+//! The control protocol: `taptoyap toggle|status|on|off|reload|settings|tap down|tap up` against the
 //! running instance, over a Unix socket at `$XDG_RUNTIME_DIR/taptoyap.sock`.
 //!
 //! One line each way, then the connection closes. Request: `toggle`, `status`, `on`, `off`, `reload`, `settings`,
-//! `sent`, `tap down <ms>` or `tap up <ms>`; `taptoyap tap down|up` adds the stamp itself.
+//! `tap down <ms>` or `tap up <ms>`; `taptoyap tap down|up` adds the stamp itself.
 //! Reply: `ok state=<state> elapsed_ms=<n> engine=<name> words=<n> skipped=<n>`, then
-//! ` first_skip=<line N: why>` when a line of the words file was skipped (it runs to the end of the
+//! ` earbud=on` while the earbud tap is on (macOS), then ` first_skip=<line N: why>` when a line of the words file was skipped (it runs to the end of the
 //! line), or `err <message>`; a script splits on spaces and `=`. `toggle` while off is not an error: it is ignored and the reply says
 //! `state=off`. Clients are short-lived `taptoyap <verb>` runs, compositor binds and scripts.
 
@@ -30,21 +30,19 @@ pub enum Command {
     Settings,
     /// The tray's Settings item: show the panel, or close it when it is open.
     SettingsToggle,
-    /// Enter was just pressed in the focused app: a yap ends.
-    Sent,
     /// Left Super went down or up, stamped in ms since boot by the client process's start time:
     /// the core applies the double-tap rule (`trigger::tap`).
     TapDown(u64),
     TapUp(u64),
+    /// Another key or a click took part in the taps so far, so they are no double-tap (`macos/trigger.rs`).
+    /// Said inside the process only: the socket does not take it.
+    TapCancel,
 }
 
 impl Command {
     /// Sent by a compositor bind on every key event, app running or not.
     pub fn is_bind(&self) -> bool {
-        matches!(
-            self,
-            Command::Sent | Command::TapDown(_) | Command::TapUp(_)
-        )
+        matches!(self, Command::TapDown(_) | Command::TapUp(_))
     }
 }
 
@@ -58,9 +56,9 @@ impl std::fmt::Display for Command {
             Command::Reload => f.write_str("reload"),
             Command::Settings => f.write_str("settings"),
             Command::SettingsToggle => f.write_str("settings toggle"),
-            Command::Sent => f.write_str("sent"),
             Command::TapDown(ms) => write!(f, "tap down {ms}"),
             Command::TapUp(ms) => write!(f, "tap up {ms}"),
+            Command::TapCancel => f.write_str("tap cancel"),
         }
     }
 }
@@ -69,6 +67,7 @@ impl std::fmt::Display for Command {
 /// USER_HZ ticks (100 a second). A compositor forks a bind's command while it handles the key and
 /// `sh -c` execs in place, so this is the key's time however late the process gets to run or to
 /// reach the socket.
+#[cfg(target_os = "linux")]
 pub fn start_ms() -> Result<u64> {
     let stat = std::fs::read_to_string("/proc/self/stat")?;
     // Fields count from the ')' that ends comm, which may hold spaces: the first after it is field 3.
@@ -79,6 +78,13 @@ pub fn start_ms() -> Result<u64> {
         .and_then(|f| f.parse().ok())
         .ok_or_else(|| Error::new("cannot read this process's start time"))?;
     Ok(ticks * 10)
+}
+
+#[cfg(target_os = "macos")]
+pub fn start_ms() -> Result<u64> {
+    Err(Error::new(
+        "tap down and tap up are for a Linux compositor's binds; on macOS the app watches Command itself",
+    ))
 }
 
 impl FromStr for Command {
@@ -104,7 +110,6 @@ impl FromStr for Command {
             "reload" => Ok(Command::Reload),
             "settings" => Ok(Command::Settings),
             "settings toggle" => Ok(Command::SettingsToggle),
-            "sent" => Ok(Command::Sent),
             other => Err(Error::new(format!("unknown command {other:?}"))),
         }
     }
@@ -120,6 +125,9 @@ pub struct Status {
     pub words: usize,
     pub skipped: usize,
     pub first_skip: Option<String>,
+    /// macOS: the earbud tap is switched on and the app is not Off. The player that has the earbud's
+    /// tap can ask, and pass a tap on with `toggle`.
+    pub earbud: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +149,9 @@ impl std::fmt::Display for Reply {
                     s.words,
                     s.skipped
                 )?;
+                if s.earbud {
+                    f.write_str(" earbud=on")?;
+                }
                 match &s.first_skip {
                     Some(why) => write!(f, " first_skip={}", why.replace(['\n', '\r'], " ")),
                     None => Ok(()),
@@ -160,7 +171,39 @@ pub fn socket_path_from(xdg_runtime_dir: Option<OsString>) -> Result<PathBuf> {
 }
 
 pub fn socket_path() -> Result<PathBuf> {
-    socket_path_from(std::env::var_os("XDG_RUNTIME_DIR"))
+    socket_path_from(runtime_dir())
+}
+
+/// The directory the socket, the lock and the clicks live in, private to the person:
+/// `$XDG_RUNTIME_DIR`, which macOS does not set, so there it is else the system's own per-user
+/// temporary directory.
+pub fn runtime_dir() -> Option<OsString> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR");
+    #[cfg(target_os = "macos")]
+    let dir = dir.or_else(user_temp_dir);
+    dir
+}
+
+/// Asked of the system and not read from `TMPDIR`: a shell can change that, and a client must find
+/// the instance from any shell.
+#[cfg(target_os = "macos")]
+fn user_temp_dir() -> Option<OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: confstr writes at most `buf.len()` bytes into `buf`.
+    let n = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    // `n` counts the NUL; 0 is an error, more than the buffer a path cut short.
+    if n == 0 || n > buf.len() {
+        return None;
+    }
+    buf.truncate(n - 1);
+    Some(OsString::from_vec(buf))
 }
 
 /// The longest a stop (Quit, a signal) waits for the last text to land: a text waiting for a
@@ -171,7 +214,8 @@ pub const QUIT_WAIT: Duration = Duration::from_secs(15);
 /// Take the instance lock, `taptoyap.lock` beside the socket, for the life of the returned file.
 /// The newest instance wins: a holder in another process (a stray of any version, with or without
 /// a tray) gets TERM and, after `QUIT_WAIT` and 5 s, KILL, then this takes the lock, so an old instance never
-/// blocks a start. The holder's pid is the one the kernel lists for the flock in `/proc/locks`.
+/// blocks a start. The holder's pid is the one the kernel lists for the flock in `/proc/locks`;
+/// macOS has no such list, so there a second instance is refused and the first one stays.
 pub fn lock(socket: &Path) -> Result<File> {
     let file = File::create(socket.with_extension("lock"))?;
     if try_take(&file)? {
@@ -209,6 +253,7 @@ fn try_take(file: &File) -> Result<bool> {
 }
 
 /// The other process holding this file's flock, from `/proc/locks`.
+#[cfg(target_os = "linux")]
 fn holder(file: &File) -> Option<i32> {
     use std::os::unix::fs::MetadataExt;
     let meta = file.metadata().ok()?;
@@ -216,9 +261,15 @@ fn holder(file: &File) -> Option<i32> {
     holder_in(&locks, meta.dev(), meta.ino(), std::process::id())
 }
 
+#[cfg(target_os = "macos")]
+fn holder(_: &File) -> Option<i32> {
+    None
+}
+
 /// The pid on the `FLOCK` line of `locks` for the file `ino` on device `dev`, other than `own`.
 /// A line reads `1: FLOCK ADVISORY WRITE <pid> <major>:<minor>:<inode> 0 EOF`, major and minor in
 /// hex, the inode in decimal; an inode number alone repeats across filesystems.
+#[cfg(target_os = "linux")]
 fn holder_in(locks: &str, dev: u64, ino: u64, own: u32) -> Option<i32> {
     let (major, minor) = (libc::major(dev) as u64, libc::minor(dev) as u64);
     locks.lines().find_map(|line| {
@@ -260,7 +311,8 @@ fn answer(conn: UnixStream, handle: &Handle) -> Result<()> {
         Ok(cmd) => handle.send(cmd),
         Err(e) => Reply::Err(e.to_string()),
     };
-    writeln!(&conn, "{reply}")?;
+    // In one write: `writeln!` sends its pieces, and a client may take the first for the whole line.
+    (&conn).write_all(format!("{reply}\n").as_bytes())?;
     Ok(())
 }
 
@@ -415,7 +467,6 @@ mod tests {
             "settings toggle".parse::<Command>().unwrap(),
             Command::SettingsToggle
         );
-        assert_eq!("sent".parse::<Command>().unwrap(), Command::Sent);
         assert_eq!(
             "tap down 123\n".parse::<Command>().unwrap(),
             Command::TapDown(123)
@@ -448,11 +499,18 @@ mod tests {
             words: 3,
             skipped: 0,
             first_skip: None,
+            earbud: false,
         };
         assert_eq!(
             Reply::Ok(status.clone()).to_string(),
             "ok state=listening elapsed_ms=1234 engine=stub words=3 skipped=0"
         );
+        status.earbud = true;
+        assert_eq!(
+            Reply::Ok(status.clone()).to_string(),
+            "ok state=listening elapsed_ms=1234 engine=stub words=3 skipped=0 earbud=on"
+        );
+        status.earbud = false;
         status.skipped = 2;
         status.first_skip = Some("line 4: unknown field \"trem\"".into());
         assert_eq!(
@@ -468,7 +526,6 @@ mod tests {
         // main.rs exits 0 without a word for these (a bind fires on every key, app or not) and
         // 1 with the message for the rest.
         for (cmd, bind) in [
-            (Command::Sent, true),
             (Command::TapDown(1), true),
             (Command::TapUp(1), true),
             (Command::Toggle, false),
@@ -513,6 +570,7 @@ mod tests {
         let _ = std::fs::remove_file(&stale);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_lock_holder_is_the_flock_on_this_file_of_another_process() {
         // A tmpfs, device 0:23; the file's inode is 4242.

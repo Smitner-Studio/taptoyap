@@ -51,10 +51,6 @@ const ALARM_EDGE: u32 = 0xff4d4f;
 const ALARM_TEXT: u32 = 0xff8a8c;
 /// Where the figure's cell starts, from the card's left edge.
 const CELL_LEFT: f32 = 4.0;
-/// The meter spans the levels the phrase judge works in: this many dBFS is empty, and
-/// `LEVEL_RANGE_DB` above it is full.
-const LEVEL_FLOOR_DB: f32 = -50.0;
-const LEVEL_RANGE_DB: f32 = 40.0;
 
 /// The size of the card in `style`: one size in every state.
 pub fn size(style: PopupStyle) -> (f32, f32) {
@@ -124,9 +120,7 @@ impl Card {
     pub fn event(&mut self, event: &Event, now: Instant) -> bool {
         match event {
             Event::Level(rms) => {
-                let db = 20.0 * rms.max(1e-6).log10();
-                let level = ((db - LEVEL_FLOOR_DB) / LEVEL_RANGE_DB).clamp(0.0, 1.0);
-                self.peak = self.peak.max(level);
+                self.peak = self.peak.max(super::level(*rms));
                 false
             }
             Event::Talking => {

@@ -1,9 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="128" height="128">
-  <rect width="32" height="32" rx="7" fill="#2b2b30"/>
-  <g fill="#eeeeee" stroke="#eeeeee">
-    <path d="M16 9V14" stroke-width="10" stroke-linecap="round" fill="none"/>
-    <path d="M7 14A9 9 0 0 0 25 14" stroke-width="2.2" fill="none"/>
-    <rect x="15" y="23" width="2" height="4" stroke="none"/>
-    <rect x="11" y="27" width="10" height="2" stroke="none"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="84 84 856 856" width="1024" height="1024">
+  <defs>
+    <path id="mouth" d="M309.6 512H714.4A48 48 0 0 1 761.1 571.1A256 256 0 0 1 262.9 571.1A48 48 0 0 1 309.6 512Z"/>
+    <clipPath id="lips"><use href="#mouth"/></clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#18694b"/>
+  <path fill="#ffd426" d="M463.2 156.5A56 56 0 0 1 560.8 156.5A192 192 0 0 0 660.9 242.3A288 288 0 0 1 653.8 784.3A192 192 0 0 0 552.9 865.2A48 48 0 0 1 471.1 865.2A192 192 0 0 0 370.2 784.3A288 288 0 0 1 363.1 242.3A192 192 0 0 0 463.2 156.5Z"/>
+  <use href="#mouth" fill="#2a1a12"/>
+  <circle clip-path="url(#lips)" cx="512" cy="768" r="128" fill="#ff6f61"/>
+  <path fill="none" stroke="#2a1a12" stroke-width="56" stroke-linecap="round" d="M320 448A64 64 0 0 1 448 448M576 448A64 64 0 0 1 704 448"/>
 </svg>

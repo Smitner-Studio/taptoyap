@@ -1,7 +1,8 @@
 //! The clipboard offer for one paste, served by this process so it can count the reads. A window
 //! that takes a paste asks the selection's owner for the text; `wl-copy` gives no word of that, so
-//! the yap's text is offered here instead, over the data-control protocol (Hyprland, Sway and the
-//! other wlroots desks have it; GNOME does not, and `offer` says so with an error).
+//! the yap's text is offered here instead, over the data-control protocol: `zwlr` (Hyprland, Sway,
+//! niri and the other wlroots desks) or `ext` (KWin, which has only that one). GNOME has neither,
+//! and `offer` says so with an error.
 //!
 //! The offer carries KeePassXC's password hint beside the text, so clipboard history leaves it
 //! alone and its reads do not pass for a paste. It lives until another program takes the
@@ -14,18 +15,12 @@ use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::channel;
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use std::sync::mpsc::{Sender, channel};
+use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_registry, wl_seat};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, event_created_child};
-use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_device_v1::{
-    self, ZwlrDataControlDeviceV1,
-};
-use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
-use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_offer_v1::ZwlrDataControlOfferV1;
-use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::{
-    self, ZwlrDataControlSourceV1,
-};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child};
+use wayland_protocols::ext::data_control::v1::client as ext;
+use wayland_protocols_wlr::data_control::v1::client as wlr;
 
 /// The text types a paste may ask for; the password hint is not one of them.
 const TEXT_TYPES: &[&str] = &[TEXT, "text/plain", "UTF8_STRING"];
@@ -60,68 +55,135 @@ impl Dispatch<wl_seat::WlSeat, ()> for Offer {
     }
 }
 
-impl Dispatch<ZwlrDataControlManagerV1, ()> for Offer {
-    fn event(
-        _: &mut Self,
-        _: &ZwlrDataControlManagerV1,
-        _: <ZwlrDataControlManagerV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+/// The two data-control protocols are the same requests and events under two names, so one macro
+/// writes the handlers and the serving of each: a module `$m` with `serve`, for the protocol at
+/// `$p` (the `device`, `manager`, `offer` and `source` modules and their types).
+macro_rules! data_control {
+    ($m:ident, $p:ident, $versions:expr,
+     $device:ident $Device:ident, $manager:ident $Manager:ident,
+     $offer:ident $Offer:ident, $source:ident $Source:ident) => {
+        mod $m {
+            use super::*;
+            use super::$p::$device::{self, $Device};
+            use super::$p::$manager::$Manager;
+            use super::$p::$offer::$Offer;
+            use super::$p::$source::{self, $Source};
 
-impl Dispatch<ZwlrDataControlDeviceV1, ()> for Offer {
-    fn event(
-        _: &mut Self,
-        _: &ZwlrDataControlDeviceV1,
-        _: zwlr_data_control_device_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-
-    event_created_child!(Offer, ZwlrDataControlDeviceV1, [
-        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
-    ]);
-}
-
-impl Dispatch<ZwlrDataControlOfferV1, ()> for Offer {
-    fn event(
-        _: &mut Self,
-        _: &ZwlrDataControlOfferV1,
-        _: <ZwlrDataControlOfferV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<ZwlrDataControlSourceV1, ()> for Offer {
-    fn event(
-        state: &mut Self,
-        source: &ZwlrDataControlSourceV1,
-        event: zwlr_data_control_source_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                let text = TEXT_TYPES.contains(&mime_type.as_str());
-                let data: &[u8] = if text { &state.text } else { b"secret" };
-                give(fd, data);
-                if text {
-                    state.reads.fetch_add(1, Ordering::SeqCst);
+            impl Dispatch<$Manager, ()> for Offer {
+                fn event(
+                    _: &mut Self,
+                    _: &$Manager,
+                    _: <$Manager as Proxy>::Event,
+                    _: &(),
+                    _: &Connection,
+                    _: &QueueHandle<Self>,
+                ) {
                 }
             }
-            zwlr_data_control_source_v1::Event::Cancelled => source.destroy(),
-            _ => {}
+
+            impl Dispatch<$Device, ()> for Offer {
+                fn event(
+                    _: &mut Self,
+                    _: &$Device,
+                    _: $device::Event,
+                    _: &(),
+                    _: &Connection,
+                    _: &QueueHandle<Self>,
+                ) {
+                }
+
+                event_created_child!(Offer, $Device, [
+                    $device::EVT_DATA_OFFER_OPCODE => ($Offer, ()),
+                ]);
+            }
+
+            impl Dispatch<$Offer, ()> for Offer {
+                fn event(
+                    _: &mut Self,
+                    _: &$Offer,
+                    _: <$Offer as Proxy>::Event,
+                    _: &(),
+                    _: &Connection,
+                    _: &QueueHandle<Self>,
+                ) {
+                }
+            }
+
+            impl Dispatch<$Source, ()> for Offer {
+                fn event(
+                    state: &mut Self,
+                    source: &$Source,
+                    event: $source::Event,
+                    _: &(),
+                    _: &Connection,
+                    _: &QueueHandle<Self>,
+                ) {
+                    match event {
+                        $source::Event::Send { mime_type, fd } => {
+                            let text = TEXT_TYPES.contains(&mime_type.as_str());
+                            let data: &[u8] = if text { &state.text } else { b"secret" };
+                            give(fd, data);
+                            if text {
+                                state.reads.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        $source::Event::Cancelled => source.destroy(),
+                        _ => {}
+                    }
+                }
+            }
+
+            /// Offer the text through this protocol and serve it until another program takes the
+            /// clipboard; `None` when the compositor does not have the protocol.
+            pub(super) fn serve(
+                globals: &GlobalList,
+                seat: &wl_seat::WlSeat,
+                conn: &Connection,
+                queue: &mut EventQueue<Offer>,
+                state: &mut Offer,
+                ready: &Sender<Result<()>>,
+            ) -> Option<Result<()>> {
+                let qh = queue.handle();
+                let manager: $Manager = globals.bind(&qh, $versions, ()).ok()?;
+                Some((|| {
+                    let device = manager.get_data_device(seat, &qh, ());
+                    let source = manager.create_data_source(&qh, ());
+                    for mime in TEXT_TYPES.iter().chain(&[PASSWORD_HINT]) {
+                        source.offer((*mime).into());
+                    }
+                    device.set_selection(Some(&source));
+                    conn.roundtrip().map_err(|e| fail("wayland", &e))?;
+                    let _ = ready.send(Ok(()));
+                    // Serve until another program takes the clipboard (our source is destroyed then).
+                    while source.is_alive() {
+                        queue
+                            .blocking_dispatch(state)
+                            .map_err(|e| fail("wayland", &e))?;
+                    }
+                    Ok(())
+                })())
+            }
         }
-    }
+    };
+}
+
+data_control!(
+    by_wlr, wlr, 1..=2,
+    zwlr_data_control_device_v1 ZwlrDataControlDeviceV1,
+    zwlr_data_control_manager_v1 ZwlrDataControlManagerV1,
+    zwlr_data_control_offer_v1 ZwlrDataControlOfferV1,
+    zwlr_data_control_source_v1 ZwlrDataControlSourceV1
+);
+data_control!(
+    by_ext, ext, 1..=1,
+    ext_data_control_device_v1 ExtDataControlDeviceV1,
+    ext_data_control_manager_v1 ExtDataControlManagerV1,
+    ext_data_control_offer_v1 ExtDataControlOfferV1,
+    ext_data_control_source_v1 ExtDataControlSourceV1
+);
+
+fn fail(what: &str, e: &dyn std::fmt::Display) -> Error {
+    Error::new(format!("{what}: {e}"))
 }
 
 /// Write `data` to the reader's end and close it.
@@ -140,32 +202,16 @@ pub fn offer(text: &str) -> Result<Arc<AtomicU32>> {
     let (ready, started) = channel();
     std::thread::spawn(move || {
         let mut serve = || -> Result<()> {
-            let fail = |what: &str, e: &dyn std::fmt::Display| Error::new(format!("{what}: {e}"));
             let conn = Connection::connect_to_env().map_err(|e| fail("wayland", &e))?;
             let (globals, mut queue) =
                 registry_queue_init::<Offer>(&conn).map_err(|e| fail("wayland", &e))?;
-            let qh = queue.handle();
             let seat: wl_seat::WlSeat = globals
-                .bind(&qh, 1..=1, ())
+                .bind(&queue.handle(), 1..=1, ())
                 .map_err(|e| fail("no seat", &e))?;
-            let manager: ZwlrDataControlManagerV1 = globals
-                .bind(&qh, 1..=2, ())
-                .map_err(|e| fail("no data-control", &e))?;
-            let device = manager.get_data_device(&seat, &qh, ());
-            let source = manager.create_data_source(&qh, ());
-            for mime in TEXT_TYPES.iter().chain(&[PASSWORD_HINT]) {
-                source.offer((*mime).into());
-            }
-            device.set_selection(Some(&source));
-            conn.roundtrip().map_err(|e| fail("wayland", &e))?;
-            let _ = ready.send(Ok(()));
-            // Serve until another program takes the clipboard (our source is destroyed then).
-            while source.is_alive() {
-                queue
-                    .blocking_dispatch(&mut state)
-                    .map_err(|e| fail("wayland", &e))?;
-            }
-            Ok(())
+            // The wlroots protocol first (what every desk but KWin has), then the standard one.
+            by_wlr::serve(&globals, &seat, &conn, &mut queue, &mut state, &ready)
+                .or_else(|| by_ext::serve(&globals, &seat, &conn, &mut queue, &mut state, &ready))
+                .unwrap_or_else(|| Err(fail("no data-control", &"neither zwlr nor ext is offered")))
         };
         if let Err(e) = serve() {
             let _ = ready.send(Err(e));

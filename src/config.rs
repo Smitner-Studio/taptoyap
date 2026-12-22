@@ -57,6 +57,8 @@ pub struct EngineConfig {
     /// Whisper and Parakeet: the path of a model file, overriding the Nix-pinned one (unset uses
     /// the packaged one). The endpoint engine: the server's speech model, else `endpoint.model`.
     pub model: Option<String>,
+    /// Whisper and Parakeet: the sha256 of the file `model` names, when it is not a pinned model.
+    pub model_sha256: Option<String>,
 }
 
 impl Default for EngineConfig {
@@ -64,6 +66,7 @@ impl Default for EngineConfig {
         EngineConfig {
             name: EngineKind::Whisper,
             model: None,
+            model_sha256: None,
         }
     }
 }
@@ -74,7 +77,7 @@ pub struct AudioConfig {
     /// Name of the capture source; unset is the default source.
     pub source: Option<String>,
     /// A yap ends after this many seconds without words: `quiet_end = 3` (the default), or
-    /// `quiet_end = "off"` so only a tap or Enter stops it.
+    /// `quiet_end = "off"` so only a tap stops it.
     pub quiet_end: QuietEnd,
 }
 
@@ -152,7 +155,8 @@ impl Default for SoundsConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TriggerConfig {
-    /// A play/pause tap from a Bluetooth device toggles the yap.
+    /// A play/pause tap from a Bluetooth device toggles the yap. On macOS the keyboard's play key
+    /// cannot be told from it, so there it is off until chosen.
     pub bluetooth_tap: bool,
     /// A double tap of the Super key toggles the yap (through the compositor binds).
     pub super_double_tap: bool,
@@ -161,7 +165,7 @@ pub struct TriggerConfig {
 impl Default for TriggerConfig {
     fn default() -> Self {
         TriggerConfig {
-            bluetooth_tap: true,
+            bluetooth_tap: cfg!(not(target_os = "macos")),
             super_double_tap: true,
         }
     }
@@ -327,6 +331,22 @@ impl Config {
         })
     }
 
+    /// Where a yap's sound goes when a server reads it: the server's name or address, without the
+    /// port. `None` while the reading is done on this computer.
+    pub fn voice_goes_to(&self) -> Option<&str> {
+        let server = self.endpoint.url.as_deref().map(host);
+        server.filter(|_| self.engine.name == EngineKind::Endpoint)
+    }
+
+    /// Where a yap's words go to be tidied, likewise.
+    pub fn words_go_to(&self) -> Option<&str> {
+        self.endpoint
+            .url
+            .as_deref()
+            .map(host)
+            .filter(|_| self.tidy.on)
+    }
+
     pub fn validate(&self) -> Result<()> {
         let a = &self.audio;
         match &a.quiet_end {
@@ -410,9 +430,56 @@ pub fn path() -> Result<PathBuf> {
     )
 }
 
+/// The name or address in an `http://` address, without the port.
+fn host(url: &str) -> &str {
+    let rest = url.strip_prefix("http://").unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or(rest);
+    match host.rfind(':') {
+        // The colons of a bare IPv6 address are in brackets.
+        Some(at) if !host.ends_with(']') => &host[..at],
+        _ => host,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_voice_goes_to_the_server_only_while_the_engine_is_one() {
+        let of = |engine: &str, url: &str| {
+            let text = format!(
+                "[engine]\nname = \"{engine}\"\n[endpoint]\nmodel = \"m\"\nurl = \"{url}\""
+            );
+            let cfg = Config::from_toml(&text).unwrap();
+            cfg.voice_goes_to().map(String::from)
+        };
+        let url = "http://box.lan:8000/v1";
+        assert_eq!(of("endpoint", url).as_deref(), Some("box.lan"));
+        assert_eq!(
+            of("endpoint", "http://[fd00::1]").as_deref(),
+            Some("[fd00::1]")
+        );
+        assert_eq!(
+            of("endpoint", "http://[fd00::1]:80").as_deref(),
+            Some("[fd00::1]")
+        );
+        assert_eq!(
+            of("whisper", url),
+            None,
+            "the tidy-up's server gets words, not sound"
+        );
+        let mut cfg = Config::from_toml(&format!(
+            "[endpoint]\nmodel = \"m\"\nurl = \"{url}\"\n[tidy]\non = true"
+        ))
+        .unwrap();
+        assert_eq!(
+            (cfg.voice_goes_to(), cfg.words_go_to()),
+            (None, Some("box.lan"))
+        );
+        cfg.tidy.on = false;
+        assert_eq!(cfg.words_go_to(), None);
+    }
 
     #[test]
     fn empty_file_is_the_defaults() {
@@ -420,6 +487,8 @@ mod tests {
         assert_eq!(cfg, Config::default());
         assert_eq!(cfg.engine.name, EngineKind::Whisper);
         assert_eq!(cfg.audio.quiet_end.secs(), Some(3.0));
+        // macOS cannot tell an earbud's tap from the keyboard's play key, which is no trigger.
+        assert_eq!(cfg.trigger.bluetooth_tap, cfg!(target_os = "linux"));
     }
 
     #[test]
@@ -604,13 +673,14 @@ mod tests {
         cfg.audio.quiet_end = QuietEnd::Word("off".into());
         cfg.typing.paste_key = PasteKey::CtrlV;
         cfg.sounds.clicks = false;
-        cfg.trigger.bluetooth_tap = false;
+        cfg.trigger.bluetooth_tap ^= true;
         cfg.ui.popup = PopupStyle::Minimal;
         cfg.tidy.on = true;
         cfg.endpoint.url = Some("http://tidy-host:8000/v1".into());
         cfg.endpoint.model = Some("tidy".into());
         cfg.endpoint.key_file = Some("/run/keys/k".into());
         cfg.engine.model = Some("/models/m.gguf".into());
+        cfg.engine.model_sha256 = Some("06fc".into());
         cfg.audio.source = Some("mic".into());
         cfg.typing.only_start_window = false;
         cfg.trigger.super_double_tap = false;

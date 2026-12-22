@@ -116,10 +116,6 @@ in
       hl.bind("SUPER + code:133", function()
           if taptoyapSuperUsed then taptoyapSuperUsed = false else hl.exec_cmd(${builtins.toJSON "${tap} up"}) end
       end, { release = true, non_consuming = true, desc = "taptoyap: double-tap Super to start, tap to stop" })
-      -- Enter ends the yap; the app never presses it. Bare Return and KP_Enter only (no ignore_mods),
-      -- so Shift+Enter, a newline in many prompts, does not; the key still reaches the app.
-      hl.bind("Return", function() hl.exec_cmd(${builtins.toJSON "${taptoyap} sent"}) end, { non_consuming = true, desc = "taptoyap: Enter ends the yap" })
-      hl.bind("KP_Enter", function() hl.exec_cmd(${builtins.toJSON "${taptoyap} sent"}) end, { non_consuming = true, desc = "taptoyap: keypad Enter ends the yap" })
     '';
   };
 }
