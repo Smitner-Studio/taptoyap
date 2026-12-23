@@ -1,5 +1,6 @@
 //! The double-tap-Super rule, in one place so a compositor bind only reports key events
-//! (`taptoyap tap down|up <ms>`). One tap ends a listening yap; two within `WINDOW` start one.
+//! (`taptoyap tap down|up <ms>`). One tap ends a listening yap, but not in its first moment
+//! (`core::GESTURE`); two within `WINDOW` start one.
 //! A tap is Super going up `HOLD` or less after it went down; the bind skips `tap up` when Super
 //! was used with another key or a mouse button.
 //!
@@ -94,9 +95,128 @@ impl Tap {
     }
 }
 
+/// Says why two presses that look like a double tap started nothing, so that the log can tell a slow
+/// hand from another program. It is fed what `Tap` is fed, in the order it happened, which only macOS
+/// gives; it holds times and never learns a key.
+#[derive(Default)]
+pub struct Missed {
+    down: Option<u64>,
+    /// The press before: when it went up, and for how long it was held.
+    before: Option<(u64, u64)>,
+    /// Something else was pressed since then.
+    between: bool,
+}
+
+/// Two presses further apart than this, or one held longer, were no try at a tap.
+const TRIED: u64 = 1000;
+
+impl Missed {
+    pub fn down(&mut self, ms: u64) {
+        self.down = Some(ms);
+    }
+
+    /// Another key took part: in a press, that was a shortcut; else it came between two.
+    pub fn cancel(&mut self) {
+        if self.down.take().is_some() {
+            self.before = None;
+        }
+        self.between = true;
+    }
+
+    /// The key went up at `ms`; `counted` when that toggled a yap, `listening` when one ran before.
+    pub fn up(&mut self, ms: u64, counted: bool, listening: bool) -> Option<String> {
+        let held = ms.saturating_sub(self.down.take()?);
+        let between = std::mem::take(&mut self.between);
+        let before = self.before.replace((ms, held));
+        if counted {
+            self.before = None;
+            return None;
+        }
+        let (hold, window) = (HOLD.as_millis() as u64, WINDOW.as_millis() as u64);
+        if held > TRIED {
+            return None;
+        }
+        if listening {
+            return Some(format!(
+                "a tap that should end a yap was held {held} ms, {hold} is the most"
+            ));
+        }
+        let (up, first) =
+            before.filter(|&(up, first)| ms.abs_diff(up) <= TRIED && first <= TRIED)?;
+        let why = if between {
+            "another key or a click came between".to_string()
+        } else if held.max(first) > hold {
+            format!("one was held {} ms, {hold} is the most", held.max(first))
+        } else {
+            format!(
+                "they were {} ms apart, {window} is the most",
+                ms.abs_diff(up)
+            )
+        };
+        Some(format!("two taps started nothing: {why}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is said at each up of these presses: (down, up, something pressed before the down, during it).
+    fn missed(presses: &[(u64, u64, bool, bool)]) -> Vec<Option<String>> {
+        let (mut tap, mut missed) = (Tap::default(), Missed::default());
+        presses
+            .iter()
+            .map(|&(down, up, before, during)| {
+                if before {
+                    tap.cancel();
+                    missed.cancel();
+                }
+                tap.down(down, false);
+                missed.down(down);
+                if during {
+                    tap.cancel();
+                    missed.cancel();
+                }
+                let counted = tap.up(up, false);
+                missed.up(up, counted, false)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_double_tap_that_did_not_count_says_why_and_shortcuts_say_nothing() {
+        let last = |presses: &[_]| missed(presses).pop().unwrap().unwrap_or_default();
+        assert_eq!(last(&[(0, 80, false, false), (200, 280, false, false)]), "");
+        assert!(
+            last(&[(0, 80, false, false), (500, 580, false, false)])
+                .ends_with("500 ms apart, 400 is the most")
+        );
+        assert!(
+            last(&[(0, 80, false, false), (200, 540, false, false)])
+                .ends_with("held 340 ms, 300 is the most")
+        );
+        assert!(last(&[(0, 80, false, false), (200, 280, true, false)]).ends_with("came between"));
+        // Copy, then paste; a tap, then a shortcut; two taps far apart.
+        assert_eq!(
+            missed(&[(0, 80, false, true), (200, 280, false, true)]),
+            [None, None]
+        );
+        assert_eq!(
+            missed(&[(0, 80, false, false), (200, 280, false, true)]),
+            [None, None]
+        );
+        assert_eq!(
+            missed(&[(0, 80, false, false), (3000, 3080, false, false)]),
+            [None, None]
+        );
+    }
+
+    #[test]
+    fn a_long_press_that_should_end_a_yap_is_said() {
+        let mut missed = Missed::default();
+        missed.down(0);
+        assert!(missed.up(350, false, true).unwrap().contains("held 350 ms"));
+    }
 
     #[derive(Clone, Copy)]
     enum E {

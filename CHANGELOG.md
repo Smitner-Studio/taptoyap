@@ -10,13 +10,78 @@ advisory-db`, then `task lint`).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-24
+
+**The earbud tap you can rely on, a lemon that listens, and a second speech model.**
+
+**For everyone, Linux included:**
+
+- The lemon is in the pop-up and moves with your voice. Your words pass beside it as you speak, in a long yap
+  too.
+- A yap waits ten seconds for you to begin.
+- When a yap fails, the pop-up says why.
+- You can choose a second speech model, Cohere, which runs on your computer like Whisper. On 255 public recordings
+  of English speech, some noisy or accented, Cohere got 5.7 words in 100 wrong and Whisper 9.8. We used these
+  recordings while we worked on the app. Whisper stays the default.
+
+**On a Mac:**
+
+- One tap of an earbud starts a yap and the next ends it, also while music plays. Switch it on in the welcome or in
+  the settings.
+- The app no longer needs the folder it was built in.
+
+**You may have to act:**
+
+- If you built 0.2.0 on a Mac, run `nix develop -c task app-install` in place of `task app`, and point Login Items
+  and the Dock to the new app: they still start the old one.
+- With the earbud tap on, a tap no longer pauses your music, and the keyboard's play key starts a yap too. Use the
+  music's own button, or turn the earbud tap off.
+
+**Known limits:**
+
+- Cohere understands English and no other language, and does not read your words list.
+- A very soft voice can be taken for silence, and in loud noise words can be missing.
+- A single short word, such as "okay", is often not typed. The pop-up then says "I heard no words".
+- A song that starts in the middle of a yap can show in the pop-up, and its words can be typed.
+
+**Not tried yet:** a macOS older than 27, earbuds other than AirPods Pro, the permissions and the welcome on a fresh
+Mac account, starting at login from Login Items, and GNOME and KDE at a real desk.
+
 ### Added
+
+- **The welcome on a Mac offers the earbud tap**: it says what the tap changes, and one button turns it on. If you saw the welcome in 0.2.0 it does not come again; the switch is in the settings.
+- **The Mac app stands alone**: `task app-install` builds it, puts it into the `Applications` folder in your home folder with its speech models inside, and links `taptoyap` into `~/.local/bin`. If that is not on your PATH, it prints the line that changes it. You can delete the clone afterwards. The app that 0.2.0 left in the clone's `target` folder is no longer needed.
+- **A second speech model to choose: Cohere Transcribe 2.0 Nano**, on this computer like Whisper. It understands English and no other language and does not read your words list; the settings say so while it is chosen. If it writes nonsense, such as one phrase over and over, the app reads the speech again in parts and tells you to check the words. On a Mac and on NixOS you pick it in the settings, and 0.2.0 still starts afterwards, with Whisper. On other distros the README says how to fetch it; 0.2.0 does not start with the `name` line that this puts into the config file.
+- **On a Mac the menu bar's lemon sleeps while your earbud's tap can start nothing**: another app, such as a call, has the earbud's microphone, or your earbud is connected and the sound goes elsewhere. Its menu says which, and whether two taps on Command still work. This shows while the earbud tap is on.
+- **The log says how long each yap took**: one line with the times and how loud the speech was, without the words. On a Mac it also says why two taps of Command started nothing. With `TAPTOYAP_TRACE=1`, for development, the log holds the text too, as before.
+- **For contributors: `task check` tries the whole app** on a Linux desk without a screen: a recording goes in, and the words must come out in a real text field. It fails if the app calls an address outside the computer. `task check-red` shows that the check notices a broken app.
 
 ### Changed
 
+- **On a Mac, with the earbud tap on, a tap yaps whatever plays**: another app could take the tap and keep it, so Tap to Yap takes it back every second. The price is above, under "You may have to act". During a call that uses the earbud's microphone the tap still belongs to the call.
+- **The face in the pop-up is the lemon**, in place of Glen and Linda. It wakes when you speak, moves with a quiet voice as well as a loud one, and on a Mac and on Hyprland it looks at your pointer. The choice of a figure is gone; a settings file that names one still loads. The bars are yellow, and the words "on the record" and "standing by" are gone. With "Reduce motion" on in a Mac's settings, the lemon's body keeps still and the line of words does not glide.
+- **The words in the pop-up flow** as one calm line at the speed of your speech, with the newest word in sight. When the yap ends they stand still. With Whisper the line moves in larger steps, because Whisper takes longer for each look.
+- **A yap waits ten seconds for you to begin**, where three seconds of quiet ended it. Once you have spoken it ends as before. A yap started by mistake therefore listens longer, and may type what somebody nearby says.
+- **On a Mac the words are pasted a quarter of a second sooner**: the wait after the tap was for a held key, which cannot disturb a paste there.
+- **The lemon in the menu bar and in the Linux tray keeps its colour while you yap**; its open mouth shows it.
+- **The Mac settings say which earbud was tested**: AirPods Pro; other Bluetooth earbuds should work.
+- **"Tell your agent" says where the agent stops for you**: at a password, at the system's questions, before it publishes anything, and on a Mac at a clash with Dictation or Siri and at the offer of the earbud tap. It ends with a check that the agent makes itself.
+- **Install on other distros covers Debian and Arch**, says on which systems it was tried, and asks for your fix or report if yours is missing.
+
 ### Fixed
 
-### Removed
+- **The pop-up keeps up in a long yap**: a phrase said more quietly than your loudest one stayed away from it. On a fast computer new words are also looked for more often. Measured on an M3 Pro while reading aloud, five yaps each: with Cohere nine of ten words stood there within half a second of being said; with Whisper 9 words in 100 never showed before the yap ended, in 0.2.0 it was 46. If the final reading fails, the pop-up's words are typed, as before.
+- **On a Mac an earbud's tap ends a yap at once**: with the earbud tap on, a running yap ignored it, and the words came after three seconds of quiet. For a second after a yap, another tap starts no new one.
+- **A third press no longer loses the yap**: whatever comes in the opening 0.3 seconds, from the key, the earbud or a menu, does not end it. The exception is a yap on a Mac that records with the earbud's own microphone, which the earbud's tap ends at any time.
+- **A yap that ends without words says so**: the pop-up reads "I heard no words", or "No sound came from the microphone" if none did.
+- **A slow speech model is free more often when you tap**: reading along for the pop-up kept it busy nearly all the time, and your text waits for the read that runs. Now it rests as long as it read before it guesses again. Where a read takes over 0.3 seconds the words come in fewer, larger steps for that; a fast model does as before.
+- **A slow computer no longer loses a yap that ends early**: a first reading of more than some twelve seconds was taken for a model that hangs. `taptoyap toggle` and a newer copy of the app now wait for such a reading too.
+- **A yap that fails says why, on every system**: on Linux a double tap without `pw-cat`, or with PipeWire off, showed nothing. Now a microphone or a speech model that fails is one short sentence in the pop-up, such as "No pw-cat: install PipeWire's tools", and beside "Hear me" in the settings. On GNOME, where the pop-up would take the keyboard, it is a notification. The log keeps the exact text.
+- **On Linux an app that cannot start says why in a notification**, if the desktop shows notifications: started from the launcher it ended without a word.
+- **Whisper no longer draws words at random**: when it was unsure, the same recording could give another text each time. This makes no bad reading better.
+- **Install on other distros: a damaged model file is not put to use**: the lines that fetch it went on after a failed check, and typed twice they broke the config file.
+- **On a Mac, `task app-open` replaces the app that runs**, also one from another folder: it said that all was well and the old one stayed.
+- **The Mac app builds with a space in the home folder's name.**
 
 ## [0.2.0] - 2026-12-22
 

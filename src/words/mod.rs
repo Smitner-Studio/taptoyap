@@ -176,14 +176,15 @@ pub fn teach_text() -> &'static str {
 /// all it needs to check its own work in one command.
 pub fn report(words_file: &Path, cfg: &Config) -> String {
     let n = cfg.words.len();
-    let read = if cfg.engine.name == EngineKind::Parakeet {
-        "Parakeet, the speech engine in use, is told none of them".to_string()
-    } else {
-        format!(
+    let untold = |engine| format!("{engine}, the speech engine in use, is told none of them");
+    let read = match cfg.engine.name {
+        EngineKind::Parakeet => untold("Parakeet"),
+        EngineKind::Cohere => untold("Cohere"),
+        _ => format!(
             "the speech model reads the first {} (file order), the other {} reach only the tidy-up",
             n.min(PROMPT_TERMS),
             n.saturating_sub(PROMPT_TERMS)
-        )
+        ),
     };
     let tidy = if cfg.tidy.on {
         "The tidy-up is on: it is told every term and every `said`."
@@ -280,11 +281,15 @@ mod tests {
             on.contains("The tidy-up is on:") && !on.contains("Skipped lines"),
             "{on}"
         );
-        let mut parakeet = config_with(3, false, &[]);
-        parakeet.engine.name = EngineKind::Parakeet;
-        assert!(
-            report(file, &parakeet).contains("Parakeet, the speech engine in use, is told none")
-        );
+        for (engine, name) in [
+            (EngineKind::Parakeet, "Parakeet"),
+            (EngineKind::Cohere, "Cohere"),
+        ] {
+            let mut cfg = config_with(3, false, &[]);
+            cfg.engine.name = engine;
+            let told = format!("{name}, the speech engine in use, is told none");
+            assert!(report(file, &cfg).contains(&told));
+        }
     }
 
     #[test]
@@ -298,8 +303,11 @@ mod tests {
         );
         for must in [
             "## Tell your agent",
-            "without asking me questions",
-            "Install on NixOS",
+            "I type it, never you",
+            "Before anything is sent or published",
+            "The welcome offers the earbud tap",
+            "add, never rewrite",
+            "anything private",
             "first 60",
             "`taptoyap reload`",
             "skipped=0",
@@ -309,6 +317,13 @@ mod tests {
         ] {
             assert!(text.contains(must), "{must}: {text}");
         }
+        // What `taptoyap words` prints holds the README's own prompt, to the letter.
+        let readme = include_str!("../../README.md");
+        let from = readme.find("```text\n").unwrap();
+        let prompt = &readme[from..from + readme[from + 3..].find("```").unwrap() + 6];
+        assert!(prompt.contains("Install Tap to Yap by the README"));
+        let printed = report(Path::new("/c/words.jsonl"), &Config::default());
+        assert!(printed.contains(prompt), "{printed}");
     }
 
     #[test]

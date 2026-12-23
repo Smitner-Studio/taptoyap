@@ -39,7 +39,7 @@ impl Capture for Microphone {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| Error::new(format!("capture: cannot run pw-cat: {e}")))?;
+            .map_err(cannot_run)?;
         let mut out = child.stdout.take().expect("stdout is piped");
         std::thread::spawn(move || {
             let mut bytes = [0u8; CHUNK * 4];
@@ -54,9 +54,20 @@ impl Capture for Microphone {
                 }
             }
             // The guard's kill also lands here; the core ignores a failure of an ended yap.
-            tx.fail("the microphone stream ended (is PipeWire running?)");
+            tx.fail(
+                Error::new("the microphone stream ended (is PipeWire running?)")
+                    .say("Microphone stopped: is PipeWire on?"),
+            );
         });
         Ok(Box::new(KillOnDrop(child)))
+    }
+}
+
+fn cannot_run(e: std::io::Error) -> Error {
+    let error = Error::new(format!("capture: cannot run pw-cat: {e}"));
+    match e.kind() {
+        std::io::ErrorKind::NotFound => error.say("No pw-cat: install PipeWire's tools"),
+        _ => error,
     }
 }
 
@@ -88,6 +99,14 @@ fn parse_sources(dump: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_pw_cat_is_named_to_the_person_and_exact_in_the_log() {
+        let missing = Command::new("taptoyap-no-such-program").spawn();
+        let e = cannot_run(missing.unwrap_err());
+        assert_eq!(e.plain(), "No pw-cat: install PipeWire's tools");
+        assert!(e.0.starts_with("capture: cannot run pw-cat: "), "{e}");
+    }
 
     #[test]
     fn sources_are_the_audio_source_nodes_and_nothing_else() {

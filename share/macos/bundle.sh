@@ -1,20 +1,35 @@
 #!/usr/bin/env bash
-# Build `target/Tap to Yap.app` from this checkout and sign it (`task app-build`). The signature is
+# Build `target/Tap to Yap.app` from this checkout and sign it (`task app-build`). It finds its speech
+# models through a link in `target`, so it needs the checkout. With a folder as its argument
+# (`install.sh`) the app goes there with the models inside, and needs nothing else. The signature is
 # the certificate `task mac-cert` made when there is one, else ad hoc: macOS then takes every build
 # for another app and asks for its permissions again.
 set -euo pipefail
 
 if [ -z "${TAPTOYAP_MODEL_DIR:-}" ]; then
-  exec nix develop -c bash "$0"
+  exec nix develop -c bash "$0" "$@"
 fi
 
 name="Tap to Yap Local Signing"
 id=studio.smitner.taptoyap
-app="$PWD/target/Tap to Yap.app"
+into="${1:-}"
+app="${into:-$PWD/target}/Tap to Yap.app"
 
 # The home folder's name stays out of the program: the compilers write the paths of the sources into it.
-export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~"
-export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$HOME=~" CXXFLAGS="${CXXFLAGS:-} -ffile-prefix-map=$HOME=~"
+# With a space in that name, each needs a way of its own to be told: cargo's list, and a file for clang.
+read -ra flags <<< "${RUSTFLAGS:-}"
+flags+=("--remap-path-prefix=$HOME=~")
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\037' && echo "${flags[*]}")
+export CARGO_ENCODED_RUSTFLAGS
+map="-ffile-prefix-map=$HOME=~"
+case "$HOME" in
+  *" "*)
+    clang=$(mktemp -d /tmp/taptoyap.XXXXXX)
+    echo "\"$map\"" > "$clang/home.cfg"
+    map="--config=$clang/home.cfg"
+    ;;
+esac
+export CFLAGS="${CFLAGS:-} $map" CXXFLAGS="${CXXFLAGS:-} $map"
 cargo build --release --locked
 if grep -qF "$HOME" target/release/taptoyap; then
   echo "app: the program holds the path of your home folder" >&2
@@ -22,13 +37,15 @@ if grep -qF "$HOME" target/release/taptoyap; then
 fi
 
 # Everything is made beside the app that is there, which is replaced only by one with a good
-# signature; whatever stops this between the two moves at the end, the old one goes back.
-new=$(mktemp -d "$PWD/target/app.XXXXXX")
+# signature; whatever stops this between the two moves at the end, the old one goes back. The folder is on the
+# same disk as the app, so that both moves are renames and no half app is ever there.
+new=$(mktemp -d "${into:-$PWD/target}/.taptoyap.XXXXXX")
 tidy() {
   if [ ! -e "$app" ] && [ -e "$new/old.app" ]; then
     mv "$new/old.app" "$app"
   fi
   rm -rf "${new:?}"
+  if [ -n "${clang:-}" ]; then rm -rf "${clang:?}"; fi
 }
 trap tidy EXIT
 in="$new/Tap to Yap.app/Contents"
@@ -63,14 +80,20 @@ for size in 16 32 128 256 512; do
 done
 /usr/bin/iconutil -c icns -o "$in/Resources/taptoyap.icns" "$icons/taptoyap.iconset"
 
-# The model stays in the Nix store, held by a link here; the app finds it through its environment.
-nix-store --realise "$TAPTOYAP_MODEL_DIR" --add-root "$PWD/target/models" > /dev/null
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 cp share/macos/Info.plist "$in/Info.plist"
 /usr/bin/plutil -insert CFBundleShortVersionString -string "$version" "$in/Info.plist"
 /usr/bin/plutil -insert CFBundleVersion -string "$version" "$in/Info.plist"
-/usr/bin/plutil -insert LSEnvironment -json '{}' "$in/Info.plist"
-/usr/bin/plutil -insert LSEnvironment.TAPTOYAP_MODEL_DIR -string "$PWD/target/models" "$in/Info.plist"
+if [ -n "$into" ]; then
+  mkdir "$in/Resources/models"
+  cp -L "$TAPTOYAP_MODEL_DIR"/*.gguf "$in/Resources/models/"
+  chmod 644 "$in/Resources/models"/*
+else
+  # The models stay in the Nix store, held by a link here; the app finds them through its environment.
+  nix-store --realise "$TAPTOYAP_MODEL_DIR" --add-root "$PWD/target/models" > /dev/null
+  /usr/bin/plutil -insert LSEnvironment -json '{}' "$in/Info.plist"
+  /usr/bin/plutil -insert LSEnvironment.TAPTOYAP_MODEL_DIR -string "$PWD/target/models" "$in/Info.plist"
+fi
 
 identities=$(/usr/bin/security find-identity -v -p codesigning)
 if grep -qF "\"$name\"" <<< "$identities"; then

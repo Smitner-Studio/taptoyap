@@ -5,6 +5,8 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
     Idle,
+    /// The earbud's tap can start nothing now.
+    Asleep,
     /// Mouth open, from 0 to `WIDE`.
     Yapping(u8),
     Off,
@@ -15,8 +17,7 @@ pub enum Mark {
 /// The widest of the mouth's steps.
 pub const WIDE: u8 = 3;
 
-/// The step of the mouth for a level of 0.0 to 1.0 (`super::level`): shut in a quiet room, wide
-/// at a raised voice.
+/// The step of the mouth for how far the feel has it open, 0.0 to 1.0.
 pub fn mouth(level: f32) -> u8 {
     ((level - 0.3) / 0.45 * WIDE as f32)
         .round()
@@ -33,13 +34,16 @@ pub fn alpha(mark: Mark, n: usize) -> Vec<u8> {
     const SUB: usize = 4;
     let unit = SIDE / (n * SUB) as f32;
     let at = |i: usize| (i as f32 + 0.5) * unit - SIDE / 2.0;
+    // Dimmer, to be told from Idle at a glance. Not by that alone: macOS dims every icon in the menu
+    // bar of a display not in use.
+    let full = if mark == Mark::Asleep { 160 } else { 255 };
     let mut out = Vec::with_capacity(n * n);
     for y in 0..n {
         for x in 0..n {
             let hits = (0..SUB * SUB)
                 .filter(|s| covers(mark, at(x * SUB + s % SUB), at(y * SUB + s / SUB)))
                 .count();
-            out.push((hits * 255 / (SUB * SUB)) as u8);
+            out.push((hits * full / (SUB * SUB)) as u8);
         }
     }
     out
@@ -52,6 +56,8 @@ fn covers(mark: Mark, x: f32, y: f32) -> bool {
     let outline = lemon(x, y, 0.0) && !lemon(x, y, LINE);
     match mark {
         Mark::Idle => outline || eyes(x, y) || line(x, y, (-96.0, 104.0), (96.0, 104.0)),
+        // Lowered lids: the happy eyes upside down, and no mouth.
+        Mark::Asleep => outline || eyes(x, -y - 112.0),
         Mark::Yapping(open) => {
             // The icon's mouth, half a circle under a straight lip, shallower in a quiet voice.
             let open = open.min(WIDE) as f32 / WIDE as f32;
@@ -140,7 +146,13 @@ mod tests {
 
     #[test]
     fn the_mark_keeps_clear_of_its_edges() {
-        for mark in [Mark::Idle, Mark::Yapping(WIDE), Mark::Off, Mark::Problem] {
+        for mark in [
+            Mark::Idle,
+            Mark::Asleep,
+            Mark::Yapping(WIDE),
+            Mark::Off,
+            Mark::Problem,
+        ] {
             let a = alpha(mark, 36);
             assert!(
                 (0..36).all(|i| a[i * 36] == 0 && a[i * 36 + 35] == 0),

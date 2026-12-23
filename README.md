@@ -1,4 +1,4 @@
-<img src="img/under-construction.gif" alt="Under construction: hazard stripes, Glen in a hard hat, a lemon." width="468">
+<img src="img/under-construction.gif" alt="Under construction: between hazard stripes, a lemon in a yellow hard hat, one earbud in, hammers the last letter into place, and the letter jumps out again." width="468">
 
 # Tap to Yap
 
@@ -13,35 +13,38 @@ it unless you say where.
 
 1. **Tap.** One earbud, once (on a Mac, switch that on first). Or double-tap Super on Linux,
    Command on a Mac.
-2. **Yap.** All of it. Go in circles.
-3. **Any app.** Wherever the cursor is. Who cares which.
+2. **Yap.** A yap is one go of talking. Go in circles.
+3. **Any app.** Wherever the cursor was when you began. Switch away, and the words wait ten seconds for you
+   to come back; then they are on the clipboard.
 
-Tap again, or go quiet for three seconds, and it types the lot. Once.
+Tap again, or go quiet for three seconds, and it types the lot. Once. Take your time with the first
+word: until you have said one, it waits ten.
 
-<img src="img/tap.webp" alt="Glen taps the earbud in his ear, once, pleased." width="480">
+<img src="img/tap.webp" alt="A lemon wears one earbud. The earbud is tapped, the lemon talks, its words show in the app's pop-up, and after a second tap they stand in a note. A drawing, not a recording." width="480">
 
 For a Mac with Apple silicon, and Linux on Wayland (Hyprland, Sway, niri, GNOME or KDE Plasma): NixOS,
-or any other distro (folded under NixOS). Install it below, or paste "Tell your agent" to an agent and it does the lot.
+or any other distro. Install it below, or paste "Tell your agent" to an agent: it does all but the few steps that need you.
 
-**Languages.** The speech model knows about a hundred and works out by itself which one you speak. Only
-English has been measured; with a strong accent it sometimes picks the wrong one.
+**Languages.** Whisper, the speech model it starts with, knows about a hundred and works out by itself which
+one you speak. English and German have been measured; with a strong accent it sometimes picks the wrong one.
 
 **What it hears.** The microphone opens only for a yap, or while you test it in the settings. The
 speech model runs on your computer, and nothing is sent anywhere unless you name a server of your
-own: no telemetry, no update check. It never reads what you type. Your words are pasted through the
+own: no telemetry, no update check. To hear of a new version, watch the repository's releases on GitHub.
+Its log holds times and how loud you spoke, as a number; never sound or words. It never reads what you type. Your words are pasted through the
 clipboard and stay there, in place of what was on it. While the earbud tap is on, that tap is Tap to
 Yap's, not your music's.
 
 ## On a Mac
 
 Apple silicon, macOS 14 or later (tried on macOS 27 only), built from this repository with
-[Nix](https://nixos.org/download/); no Xcode, no Apple account. Have 7 GB free.
+[Nix](https://nixos.org/download/); no Xcode, no Apple account. Have 8 GB free.
 
 1. **Turn off Apple's own two taps of Command**, or Dictation or Siri starts too. In System
    Settings, set the Dictation shortcut (under Keyboard) and Siri's keyboard shortcut (under Siri,
    or Apple Intelligence & Siri) to anything but pressing Command twice. The app tells you, once,
    when it finds either still there.
-2. **Get Nix.** Its installer asks a few questions:
+2. **Get Nix.** Its installer asks a few questions and your Mac's password:
 
    ```sh
    sh <(curl --proto '=https' --tlsv1.2 -L https://nixos.org/nix/install)
@@ -60,37 +63,53 @@ Apple silicon, macOS 14 or later (tried on macOS 27 only), built from this repos
    ```sh
    git clone https://github.com/Smitner-Studio/taptoyap && cd taptoyap
    nix develop -c task mac-cert
-   nix develop -c task app
+   nix develop -c task app-install
    ```
 
    `task mac-cert` is needed once: it makes a certificate of your own, so macOS remembers what you
-   allow. `task app` builds, signs and opens the app.
+   allow. `task app-install` builds and signs the app, puts it into the `Applications` folder in your
+   home folder with its speech models inside, links its command, `taptoyap`, into `~/.local/bin`, and
+   opens it. If your shell does not look there, it prints the one line that changes that.
 
    The certificate is self-signed, signs code on this Mac only and lives in your login keychain.
-   The first build fetches the toolchain and the 620 MB speech model and takes a while; the app
-   itself downloads nothing. When macOS asks whether `codesign` may use the key, type your password
+   The first `nix develop` line fetches the toolchain and two speech models (Whisper, 620 MB, and Cohere,
+   530 MB), which takes a while; then `mac-cert` asks for your Mac's password. The app itself downloads
+   nothing. When macOS asks whether `codesign` may use the key, type your password
    and choose Allow; it asks again at the next build. Always Allow ends the asking, but then any
    program you run could sign itself as Tap to Yap and use the microphone and the typing you
    allowed it.
 
-Double-tap Command to start a yap, tap it once to end it; the menu bar's lemon does the rest.
+   At the first start macOS asks for the microphone, then for Accessibility: open System Settings from that
+   window and switch Tap to Yap on. Why, stands below. Then a welcome offers the earbud tap.
 
-**To update**, run `git pull && nix develop -c task app` in the clone. macOS keeps what you allowed,
-because the new build is signed with the same certificate; without one it asks again every time.
+Double-tap Command to start a yap, tap it once to end it. The lemon in the menu bar is the app: its menu opens
+the settings, turns it off and quits it.
 
-**The earbud tap is off until you turn it on** in the settings, because macOS does not say whether a
-"play" came from an earbud or from the keyboard's play key. Turned on, it works while your sound
-goes to a Bluetooth earbud and no other app plays, and during that time the play key starts a yap
-too. A wired headset's button never does. With it on, a yap records with the Mac's own microphone
+**To update**, run `git pull && nix develop -c task app-install` in the clone, or in a new one. macOS keeps what you allowed,
+because the new build is signed with the same certificate; without one it asks again every time. If you built
+0.2.0, point Login Items and the Dock to the new app: they still start the old one in the clone.
+
+**The earbud tap is off until you turn it on**, in the welcome at the first start or in the settings, because macOS does not say whether a
+"play" came from an earbud or from the keyboard's play key. Turned on, a tap always yaps while your
+sound goes to a Bluetooth earbud, whatever plays, and so does the play key: pause your music with its own
+button, or turn the earbud tap off. A wired headset's button never yaps. With it on, a yap records with the Mac's own microphone
 unless you pick one in the settings: while an earbud's microphone is open, macOS takes its tap for a
 call's mute and shows "Microphone Off".
+While the tap can start nothing, because another app has the earbud's microphone (a call) or your sound is not on
+the earbud that is connected, the lemon in the menu bar sleeps. Its menu says why, and that two taps on Command
+still start a yap, if that is switched on. Tested with AirPods Pro; other
+Bluetooth earbuds whose tap sends play or pause should work.
 
-Ending needs no switch: the tap that mutes you in a call (some AirPods and Beats have one) ends any
-yap, however it began.
+With the earbud tap off, a tap still ends a yap that records with the earbud's own microphone, if that tap
+mutes you in a call (some AirPods and Beats have one).
 
-The app is `target/Tap to Yap.app` in the clone, and needs the clone where it is. It does not start at login: double-click it, or
-run `nix develop -c task app-open`. Its command line is
-`"target/Tap to Yap.app/Contents/MacOS/taptoyap"`.
+The app is `~/Applications/Tap to Yap.app` and needs nothing else: you can delete the clone, and
+`nix-collect-garbage` then frees the toolchain and the build's copy of the models. For another folder, give
+its full path, and give it at every update too, or a second app comes into `~/Applications`:
+`nix develop -c task app-install TO=/Applications`. To start it, double-click it. It does not start
+at login; add it under System Settings, General, Login Items. `taptoyap status`
+and `taptoyap reload` answer in any folder while it runs; without the link, the command is
+`~/Applications/"Tap to Yap.app"/Contents/MacOS/taptoyap`.
 
 **What macOS asks for, and why.** Until both are allowed, the menu bar's lemon shows an exclamation mark and its
 menu opens the right page.
@@ -103,28 +122,36 @@ menu opens the right page.
 Fn, Caps Lock), no other key. Each time one moves it also reads how many key presses and clicks
 macOS has counted, never which, so it knows Command+C or a Command+click from a tap of Command and
 still cannot know what you type. It sees which app is in
-front, to paste there, and where the pointer is, for the pop-up's figure to look at. It writes the
+front, to paste there, and where the pointer is, for the pop-up's lemon to look at. With the earbud tap on and
+the lemon in the menu bar, it asks macOS each second which programs are recording and from which device, to tell you
+when a call has your earbud. At the start it reads the shortcuts of Dictation and Siri. It writes the
 clipboard and never reads it. What it pastes is marked so clipboard histories skip it; words it could
 not paste are not, so a history may keep them. On a Mac the words are for that Mac alone: Handoff
 does not offer them to your other devices.
 
 **Remove it.** Quit it from the menu bar. These lines remove, in this order, its permissions, the
-certificate with your trust in it, and your settings and words:
+certificate with your trust in it, the app with its models (if you chose another folder, its path goes there), its command and its log, and your
+settings and words:
 
 ```sh
 tccutil reset All studio.smitner.taptoyap
 security delete-identity -t -c "Tap to Yap Local Signing"
+rm -rf ~/Applications/"Tap to Yap.app"
+case "$(readlink ~/.local/bin/taptoyap)" in *"/Tap to Yap.app/"*) rm ~/.local/bin/taptoyap ;; esac
+rm -f ~/Library/Logs/taptoyap.log
 rm -rf ~/.config/taptoyap
 ```
 
-Delete the clone, which holds the app, and run `nix-collect-garbage` to free the toolchain and
-the model.
+Delete the clone too, if you still have it, and run `nix-collect-garbage` to free the toolchain. If a
+line for `~/.local/bin` went into your shell's settings and nothing else needs it, take it out. Nix itself
+stays. To remove it too, follow [its own steps](https://nix.dev/manual/nix/latest/installation/uninstall).
 
 ## Install on NixOS
 
 Add the flake, enable both modules, switch. The NixOS module installs the package and one udev
 rule that lets your login read your earbud's tap button (and nothing else). The Home Manager module
-runs Tap to Yap as a user service and, on Hyprland, adds the double-tap Super bind.
+runs Tap to Yap as a user service and, if Home Manager writes your Hyprland config, adds the double-tap Super bind.
+It fetches three speech models (1.9 GB) and compiles the app on your computer.
 
 ```nix
 # flake.nix
@@ -152,7 +179,7 @@ runs Tap to Yap as a user service and, on Hyprland, adds the double-tap Super bi
             home.stateVersion = "26.11"; # Home Manager's own required line: your NixOS release
             programs.taptoyap = {
               enable = true;
-              settings.ui.persona = "linda"; # any key of the config file; only what you set is written, once
+              settings.ui.popup = "minimal"; # any key of the config file; only what you set is written, once
             };
           };
         }
@@ -162,33 +189,42 @@ runs Tap to Yap as a user service and, on Hyprland, adds the double-tap Super bi
 }
 ```
 
-On Hyprland, Home Manager needs `wayland.windowManager.hyprland.configType = "lua"`; elsewhere bind
-Super yourself, as step 5 of "Install on other distros" says. Check it with `taptoyap status`. The tray icon (your bar
+If Home Manager writes your Hyprland config (`wayland.windowManager.hyprland.enable`), it also needs
+`configType = "lua"` there. In every other case, a hand-written Hyprland config included, bind Super yourself, as step 5 of "Install on other distros" says. Check it with `taptoyap status`. The tray icon (your bar
 needs a tray, such as Waybar's) turns it off and on, opens the settings and quits. Only the
-earbud's own tap starts a yap, not the keyboard's media keys. To remove it, take those lines out,
+earbud's own tap starts a yap, not the keyboard's media keys. To update, run `nix flake update taptoyap` and switch. To remove it, take those lines out,
 switch, and delete `~/.config/taptoyap`.
+
+## Install on other Linux distros
 
 <details>
 <summary>Install on other distros</summary>
 
-Hyprland, Sway and niri work as they are. GNOME and KDE Plasma ask you first: see "On GNOME and KDE
-Plasma" below.
+Tried on Ubuntu 26.04, Debian 13 and Fedora 45, each on its own Sway, with a recording in place of a
+microphone; not yet on Arch. Hyprland and niri take the words the same way as Sway. GNOME and KDE Plasma
+ask you first: see "On GNOME and KDE Plasma" in the README.
 
-**1. Get it.** On x86_64, download the tarball and its `.sha256` from
+**1. Get it.** The download is for x86_64 processors with AVX2 (most since 2013) and needs glibc 2.39 or newer:
+Ubuntu 24.04, Debian 13, Fedora 40, or later (`ldd --version` says yours). Download the tarball and its `.sha256` from
 [Releases](https://github.com/Smitner-Studio/taptoyap/releases), check it
-(`sha256sum -c taptoyap-*.tar.gz.sha256`), unpack it and put `taptoyap` on your `PATH`. Elsewhere,
-build it (step 2).
+(`sha256sum -c taptoyap-*.tar.gz.sha256`), unpack it and put `taptoyap` on your `PATH`. On
+anything else, build it (step 2); that is not tried.
 
-**2. Packages.** To run it (a Wayland desktop has most of these already):
+**2. Packages.** To run it (a Wayland desktop has most of these already). Debian takes Ubuntu's line; on Arch,
+`vulkan-swrast` is for a computer without a graphics chip's own Vulkan driver:
 
 ```sh
 # Ubuntu
-sudo apt install libvulkan1 mesa-vulkan-drivers libxkbcommon0 libfontconfig1 wl-clipboard wtype pipewire-bin
+sudo apt install libvulkan1 mesa-vulkan-drivers libxkbcommon0 libfontconfig1 wl-clipboard wtype pipewire-bin curl
 # Fedora
-sudo dnf install vulkan-loader mesa-vulkan-drivers libxkbcommon fontconfig wl-clipboard wtype pipewire-utils
+sudo dnf install vulkan-loader mesa-vulkan-drivers libxkbcommon fontconfig wl-clipboard wtype pipewire-utils curl
+# Arch
+sudo pacman -S --needed vulkan-icd-loader vulkan-swrast libxkbcommon fontconfig wl-clipboard wtype pipewire pipewire-audio curl
 ```
 
-To build it too, about four minutes (rustup reads the pinned toolchain from `rust-toolchain.toml`):
+To build it too, on Ubuntu or Fedora, get the source first (it needs `git`), and run everything below in its folder:
+`git clone https://github.com/Smitner-Studio/taptoyap && cd taptoyap`. rustup reads the pinned toolchain from
+`rust-toolchain.toml` there. Have several GB of memory free.
 
 ```sh
 # Ubuntu
@@ -204,14 +240,33 @@ cargo build --release --locked
 The program is then `target/release/taptoyap`.
 
 **3. The model.** The app never downloads one. Fetch Whisper large-v3-turbo (620 MB), check it and
-name it in a new config file:
+name it in the config file. Each line runs only if the one before went well, and typing it again does no harm:
 
 ```sh
-mkdir -p ~/.local/share/taptoyap ~/.config/taptoyap && cd ~/.local/share/taptoyap
-curl -LO https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/18ada752005f5fddef499256f9a458d0b37a203a/whisper-large-v3-turbo-Q5_K_M.gguf
-echo "06fc9923c09fb3ae878ea12c34d1be3ed18fad039ab14b4b045c7b6c40af56b2  whisper-large-v3-turbo-Q5_K_M.gguf" | sha256sum -c
-printf '[engine]\nmodel = "%s"\n' "$PWD/whisper-large-v3-turbo-Q5_K_M.gguf" >> ~/.config/taptoyap/config.toml
+mkdir -p ~/.local/share/taptoyap ~/.config/taptoyap && cd ~/.local/share/taptoyap &&
+curl -Lo whisper.part https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/18ada752005f5fddef499256f9a458d0b37a203a/whisper-large-v3-turbo-Q5_K_M.gguf &&
+echo "06fc9923c09fb3ae878ea12c34d1be3ed18fad039ab14b4b045c7b6c40af56b2  whisper.part" | sha256sum -c && mv whisper.part whisper-large-v3-turbo-Q5_K_M.gguf &&
+{ grep -qsE '^(\[engine\]|engine\.)' ~/.config/taptoyap/config.toml || printf '\n[engine]\nmodel = "%s"\n' "$PWD/whisper-large-v3-turbo-Q5_K_M.gguf" >> ~/.config/taptoyap/config.toml; }
 ```
+
+If your config already has an `[engine]` block or an `engine.` line, name the file there yourself.
+
+**Cohere instead.** A second model (530 MB), in our tests with fewer wrong words in English than Whisper. It hears
+English only and does not use your words list. After step 3, this fetches it, checks it and puts it in Whisper's
+place, in the same way. If your config has a `name` for the engine already, it stops and says so:
+
+```sh
+cd ~/.local/share/taptoyap &&
+{ ! grep -qE '^(engine\.)?name *=' ~/.config/taptoyap/config.toml || { echo "Stopped: config.toml names an engine already. Change its name and model there."; false; }; } &&
+curl -Lo cohere.part https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf &&
+echo "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89  cohere.part" | sha256sum -c && mv cohere.part cohere-transcribe-2.0-nano-Q8_0.gguf &&
+sed -i "s|^model = .*/whisper-large-v3-turbo-Q5_K_M.gguf\"|name = \"cohere\"\nmodel = \"$PWD/cohere-transcribe-2.0-nano-Q8_0.gguf\"|" ~/.config/taptoyap/config.toml
+```
+
+If the app runs, `taptoyap reload` then answers `ok` with `engine=cohere`, or `err` and why. If it names another engine, write
+`name = "cohere"` and the file's path as `model` under `[engine]` in `config.toml` yourself. To go back, take the
+`name` line out of the file and name Whisper's file under `model` again. Version 0.2.0 does not start with
+that `name` line.
 
 **4. The earbud.** One udev rule lets your login read the earbud's tap button and nothing else. Put
 it in place, then reconnect the earbud:
@@ -222,10 +277,14 @@ sudo udevadm control --reload
 ```
 
 **5. Start it and bind the keys.** Run `taptoyap run` at login (your compositor's autostart; on
-Sway, `exec taptoyap run` in its config) and check it with `taptoyap status`. Bind Super's press to
+Sway, `exec taptoyap run` in its config; on GNOME and KDE the desktop's own startup settings) and check it with `taptoyap status`. Bind Super's press to
 `taptoyap tap down` and its release to `taptoyap tap up`; where your desktop cannot bind a lone
 Super, bind `taptoyap toggle` to a key instead. `taptoyap settings` opens the settings, and
 `taptoyap off` pauses it.
+
+Start it now with `taptoyap open`; while it runs, the same command opens the settings. To quit, use the
+tray icon or `pkill -x taptoyap`. **To update**, quit it, put the new
+`taptoyap` in place of the old one and start it with `taptoyap open`.
 
 **To remove it**, delete the binary, the binds, `/etc/udev/rules.d/70-taptoyap-avrcp.rules`,
 `~/.config/taptoyap`, `~/.local/share/taptoyap` and `~/.local/state/taptoyap`.
@@ -259,30 +318,30 @@ notification, Remote Control Started, at the first yap after each later start.
 
 </details>
 
+Your desktop or distro not on the list, or not working yet? Make it work and send the fix as a pull
+request, or open an issue saying what works and what doesn't on yours. An agent that mended it for you
+asks you before it sends anything.
+
 ## Tell your agent
 
-Paste this to an agent and it installs Tap to Yap and fills in your words, in one go.
-`taptoyap words` prints it too.
+Paste this to an agent and it installs Tap to Yap and fills in your words. It stops where only you
+can go on. `taptoyap words` prints it too.
 
 ```text
-Install Tap to Yap for me, then teach it my words. Do the whole job without asking me questions,
-except the one in step 1.
+Install Tap to Yap by the README at https://github.com/Smitner-Studio/taptoyap, then teach it my
+words. Do it alone. Only here stop, tell me what I will see and do, and wait:
 
-1. Install. In the README at https://github.com/Smitner-Studio/taptoyap follow "On a Mac" on a
-   Mac, "Install on NixOS" on NixOS, or "Install on other distros" on any other Linux; then check
-   that `taptoyap status` answers. If the install is blocked on this machine, clone the repository,
-   make it work here anyway, then ask me (with your interactive question tool, if you have one)
-   before offering the fix back as a pull request.
-2. Find my words: names of people, projects, products and places, jargon, and acronyms I say
-   aloud. Take them from what you can see on this machine: my recent prompts and notes, my project
-   and repository names, the tools I use, and any dictation of mine that came out wrong. Ask me
-   only if you can see nothing at all.
-3. Write them to ~/.config/taptoyap/words.jsonl as the README's "Teach it your words" says. Put the
-   ones that came out wrong first (proven), then the rest by how often I say them: the speech model
-   reads only the first 60. Leave out ordinary words, whole sentences and anything private
-   (passwords, addresses, health). Keep the lines already in the file; add, never rewrite.
-4. Run `taptoyap reload` until its answer says skipped=0.
-5. Show me what you added as a short list, each marked proven or guessed.
+- A password: Nix's installer, sudo, `task mac-cert`, codesign (I pick Allow). I type it, never you.
+- The system asks whether it may hear me or type.
+- Before anything is sent or published, such as an issue or a pull request.
+- On a Mac: Apple's command line tools want installing. If Dictation or Siri answers two taps of
+  Command, I change it. The welcome offers the earbud tap: I may click to turn it on.
+
+For my words, follow "Teach it your words" in what `taptoyap words` prints.
+
+Then check: from my home folder, `taptoyap status` answers `ok` and `taptoyap reload` says
+`skipped=0` (on a Mac perhaps `~/.local/bin/taptoyap`). Then tell me how I start my first yap:
+one tap on an earbud if that is on, else the keys.
 ```
 
 ## Teach it your words
@@ -305,18 +364,30 @@ blank lines ignored, any other field an error:
 {"term": "Tap to Yap"}
 ```
 
+**Which words.** Names of people, projects, products and places, jargon, and acronyms said aloud. An
+agent takes them from what it can see on this machine: recent prompts and notes, project and repository
+names, the tools in use, and any dictation that came out wrong. It asks only if it can see nothing at
+all. First come the ones that came out wrong (proven), then the rest by how often they are said. Leave
+out ordinary words, whole sentences and anything private (passwords, addresses, health). Keep the lines
+already in the file: add, never rewrite. At the end the agent shows what it added as a short list, each
+marked proven or guessed.
+
 The words tell the models what to expect and never rewrite the text. The speech model (Whisper or a
-server; Parakeet takes none) is told the first 60 `term`s; past 60, a word reaches only the
+server; Cohere and Parakeet take none) is told the first 60 `term`s; past 60, a word reaches only the
 tidy-up, when it is on. Whisper reads at most about 220 tokens of them, and sixty long names can
 pass that: then the last of the 60 go first, so put the words that matter most at the top.
 
-Check the file with `taptoyap reload`: its answer ends `words=<n> skipped=<m>` and, when a line was
-skipped, `first_skip=line N: why`. A bad line is skipped and the rest still load.
+Check the file with `taptoyap reload`: its answer holds `words=<n> skipped=<m>` and, when a line was
+skipped, ends with `first_skip=line N: why`. A bad line is skipped and the rest still load:
+mend it until the answer says `skipped=0`.
 
 ## Settings, your own server, and building
 
 Every setting is in `~/.config/taptoyap/config.toml`; a missing file is all defaults. The settings
-window edits it at once and keeps no comments; after a hand edit, run `taptoyap reload`.
+window edits it at once and keeps no comments; after a hand edit, run `taptoyap reload`. On a Mac and on
+NixOS you can pick Cohere there; it is kept in the file's first line, a comment, because version 0.2.0 does not start with
+an engine it does not know; so you can go back to 0.2.0. With `engine.name = "cohere"` written by
+hand you cannot, until you take it out.
 
 <details>
 <summary>Your own server (optional)</summary>
@@ -341,20 +412,21 @@ what is sent (your words or your voice, your words file and the key) and change 
 server on this computer or on a network you trust; for one further away, run a proxy or a tunnel that
 encrypts on this computer and give its address.
 
-It never loses words: if the server fails, the words as heard are typed and one error shows. It
-leaves "at five, no wait, at six" as said; a big enough model can be asked to apply it in
+The tidy-up loses no words: if the server fails, the words as heard are typed, the problem sound plays and the
+log says why. It leaves "at five, no wait, at six" as said; a big enough model can be asked to apply it in
 `tidy.prompt`.
 
 For the server to hear you too, set `engine.name = "endpoint"` and `engine.model` to its speech
 model (unset, `endpoint.model` is sent). The whole yap goes in one `POST {url}/audio/transcriptions`
-when it ends, so the pop-up shows no words while you speak; it says where your voice goes instead.
+when it ends, so the pop-up shows no words while you speak; it says where your voice goes instead. If the
+server does not answer, that yap is lost: nothing is typed, and the pop-up says so.
 
 </details>
 
 <details>
 <summary>Models and credits</summary>
 
-Both models are GGUF files converted for [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp),
+The models are GGUF files converted for [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp),
 which runs them, and pinned by Nix. The app checks a model file's checksum before it loads it and
 refuses any other file. On Linux you can still use a model of your own: name it in `engine.model` and
 its sha256 in `engine.model_sha256`. A model file can harm the program that loads it, so use one you
@@ -363,6 +435,10 @@ trust.
 - **Whisper large-v3-turbo** (the default), by OpenAI, MIT licence, Copyright (c) 2022 OpenAI.
   Converted and quantised (Q5_K_M) by handy-computer; the weights were not retrained.
   Source: https://huggingface.co/openai/whisper-large-v3-turbo
+- **Cohere Transcribe 2.0 Nano** (`engine.name = "cohere"`; it hears English only here), by Cohere Labs,
+  [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0). Converted and quantised (Q8_0) by
+  handy-computer; the weights were not retrained.
+  Source: https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano
 - **Parakeet TDT 0.6B v3** (`engine.name = "parakeet"`; packaged on NixOS), by NVIDIA,
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Converted and quantised (Q8_0) by
   handy-computer; the weights were not retrained, so the changes are the format and the reduced
@@ -381,5 +457,7 @@ trust.
 
 </details>
 
-Apache 2 licence, free to use, copy, change and share. Not valid inside the helicopter.
+Apache 2 licence, free to use, copy, change and share.
 Copyright 2026 Smitner Studio. The models keep their own licences. [Changelog](CHANGELOG.md)
+
+Apache, like the helicopter. No helicopter is included.

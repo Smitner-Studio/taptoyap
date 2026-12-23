@@ -1,15 +1,15 @@
 //! The menu bar item: what the tray is on Linux, with the same actions. A click opens its menu,
 //! as every item there does, so switching the app Off is an entry of the menu. The icon is the
-//! lemon of `ui::mark`: plain while idle, struck through while Off, and red while yapping, when its
-//! mouth goes with the voice.
+//! lemon of `ui::mark`: struck through while Off, and its mouth goes with the voice while yapping. It has
+//! the menu bar's own colour throughout.
 //!
 //! AppKit wants it on the main thread; a thread of its own follows the event stream.
 
-use super::{bundled, microphone, trusted};
+use super::{asleep, bundled, microphone, trusted};
 use crate::control::Command;
 use crate::core::Handle;
 use crate::event::{Event, State};
-use crate::ui::level;
+use crate::ui::feel::Feel;
 use crate::ui::mark::{self, Mark};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -18,7 +18,7 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSBitmapImageRep, NSColor, NSDeviceRGBColorSpace, NSImage, NSMenu, NSMenuDelegate, NSMenuItem,
+    NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage, NSMenu, NSMenuDelegate, NSMenuItem,
     NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSSize, NSString};
@@ -39,17 +39,20 @@ pub fn start(handle: Handle, events: Receiver<Event>, mut shown: bool) {
             DispatchQueue::main().exec_async(move || draw(shown.then_some((state, handle))));
         };
         show(state, shown);
-        // The mouth as drawn, the loudest level since then, and when that was.
+        // The mouth as drawn, the widest it was since then, and when that was.
         let (mut open, mut peak, mut moved) = (0, 0.0f32, Instant::now());
+        let mut feel = Feel::default();
         for event in events {
             let before = (state, shown);
             match event {
                 Event::State(s) => {
                     state = s;
                     (open, peak) = (0, 0.0);
+                    feel = feel.next();
                 }
                 Event::Level(rms) if shown && state == State::Listening => {
-                    peak = peak.max(level(rms));
+                    feel.hear(Some(rms));
+                    peak = peak.max(feel.face(true).open);
                     if moved.elapsed() >= MOUTH_STEP {
                         let next = mark::mouth(peak);
                         (peak, moved) = (0.0, Instant::now());
@@ -128,8 +131,6 @@ fn paint(button: &NSStatusBarButton, state: State, open: u8) {
     image.setAccessibilityDescription(Some(&says));
     button.setImage(Some(&image));
     button.setToolTip(Some(&says));
-    let red = (state == State::Listening).then(NSColor::systemRedColor);
-    button.setContentTintColor(red.as_deref());
 }
 
 /// The mark as a template, which macOS colours to suit the menu bar: 18 points to a side, drawn
@@ -186,6 +187,7 @@ fn face(state: State, open: u8) -> (Mark, &'static str) {
             Mark::Problem,
             "Tap to Yap needs your permission: click here",
         ),
+        _ if !asleep::why().is_empty() => (Mark::Asleep, "Tap to Yap (the earbud's tap is asleep)"),
         _ => (Mark::Idle, "Tap to Yap"),
     }
 }
@@ -217,6 +219,9 @@ fn fill(menu: &NSMenu, actions: &Actions) {
     }
     if bundled() && !trusted(false) {
         entry("Allow Typing and Double-Tap…", sel!(trust:), true);
+    }
+    for line in asleep::why() {
+        entry(&line, sel!(toggle:), false);
     }
     if menu.numberOfItems() > 0 {
         menu.addItem(&NSMenuItem::separatorItem(main));

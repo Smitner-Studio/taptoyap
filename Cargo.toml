@@ -1,6 +1,6 @@
 [package]
 name = "taptoyap"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Tap your earbud and yap; your words land in any app"
@@ -17,6 +17,8 @@ sha2 = { version = "0.11", default-features = false }
 # The pop-up: a layer-shell overlay drawn by GPUI (the one UI toolkit: pop-up and settings window).
 gpui = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+# The type GPUI takes a computed picture in; in the lock already, through GPUI.
+image = { version = "0.25", default-features = false }
 # One ioctl (EVIOCGRAB), poll and the input_event layout: the whole evdev surface, no evdev crate.
 libc = "0.2"
 gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component"] }

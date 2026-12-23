@@ -6039,7 +6039,7 @@ dependencies = [
 
 [[package]]
 name = "taptoyap"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ashpd 0.14.3",
  "block2 0.6.2",
@@ -6047,6 +6047,7 @@ dependencies = [
  "gpui",
  "gpui-kit",
  "gpui_platform",
+ "image",
  "ksni",
  "libc",
  "objc2 0.6.5",

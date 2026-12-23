@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use taptoyap::capture::StubCapture;
 use taptoyap::config::Config;
 use taptoyap::control::{self, Command, Reply};
@@ -61,8 +61,12 @@ fn start(file_text: &str, loud: usize) -> (Handle, Receiver<Event>, Collect, Fil
     (handle, events, sink, file)
 }
 
+/// One end for the whole wait: a yap that goes on sends events all the time.
 fn wait_for(events: &Receiver<Event>, mut want: impl FnMut(&Event) -> bool) -> Event {
-    while let Ok(e) = events.recv_timeout(CEILING) {
+    let end = Instant::now() + CEILING;
+    while let Some(left) = end.checked_duration_since(Instant::now())
+        && let Ok(e) = events.recv_timeout(left)
+    {
         if want(&e) {
             return e;
         }
@@ -75,6 +79,12 @@ fn state_of(reply: Reply) -> State {
         Reply::Ok(s) => s.state,
         Reply::Err(e) => panic!("{e}"),
     }
+}
+
+/// Tap to end the yap, as a person does: once the gesture that began it is over.
+fn tap_to_end(handle: &Handle) -> State {
+    std::thread::sleep(core::GESTURE);
+    state_of(handle.toggle())
 }
 
 fn temp_socket(name: &str) -> PathBuf {
@@ -104,6 +114,7 @@ fn toggle_and_status_over_the_socket() {
     let s = ask(Command::Status);
     assert!(s.starts_with("ok state=listening elapsed_ms="), "{s}");
     assert!(s.ends_with(" engine=stub words=0 skipped=0"), "{s}");
+    std::thread::sleep(core::GESTURE);
     assert_eq!(state(Command::Toggle), "state=idle");
 
     let typed = sink.0.lock().unwrap().clone();
@@ -266,7 +277,7 @@ fn quiet_off_only_a_tap_stops() {
         |e| matches!(e, Event::Elapsed(t) if *t >= Duration::from_secs(8)),
     );
     assert_eq!(state_of(handle.status()), State::Listening);
-    assert_eq!(state_of(handle.toggle()), State::Idle);
+    assert_eq!(tap_to_end(&handle), State::Idle);
 }
 
 #[test]
@@ -310,7 +321,104 @@ fn the_tap_verbs_start_with_two_taps_and_end_with_one() {
     };
     assert_eq!(state_of(tap(&handle, 1000)), State::Idle);
     assert_eq!(state_of(tap(&handle, 1150)), State::Listening);
-    assert_eq!(state_of(tap(&handle, 1300)), State::Idle);
+    // A third press at once is still that gesture, whatever its stamp; the next tap ends the yap.
+    assert_eq!(state_of(tap(&handle, 1300)), State::Listening);
+    std::thread::sleep(core::GESTURE);
+    assert_eq!(state_of(tap(&handle, 1700)), State::Idle);
+}
+
+/// Keeps the core busy at the end of a yap, as a long final reading does, until it is let go.
+struct Busy {
+    ending: Sender<()>,
+    go: Receiver<()>,
+}
+
+impl Sink for Busy {
+    fn end(&mut self, _: &str) {
+        let _ = self.ending.send(());
+        let _ = self.go.recv();
+    }
+}
+
+#[test]
+fn a_whole_yap_that_queued_behind_a_busy_core_does_not_stay_open() {
+    let ((ending, ended), (let_go, go)) = (channel(), channel());
+    let config = text("[audio]\nquiet_end = \"off\"");
+    let bus = Bus::new();
+    let parts = Parts {
+        config: Config::from_toml(&config).unwrap(),
+        load: Box::new(move || Config::from_toml(&config)),
+        build: Box::new(|_| {
+            Ok((
+                Box::new(StubEngine),
+                Box::new(StubCapture {
+                    chunk_ms: 100,
+                    pace: Duration::from_millis(5),
+                    loud_chunks: 1000,
+                }),
+            ))
+        }),
+        sink: Box::new(Busy { ending, go }),
+    };
+    let (handle, _join) = core::spawn(parts, bus.clone()).unwrap();
+    let events = bus.subscribe();
+    handle.toggle();
+    wait_for(&events, |e| matches!(e, Event::Words(_)));
+    std::thread::sleep(core::GESTURE);
+    handle.post(Command::Toggle);
+    ended.recv_timeout(CEILING).unwrap();
+    // The core is busy. One tap begins the next yap, and one half a second later ends it; both wait.
+    handle.post(Command::Toggle);
+    std::thread::sleep(Duration::from_millis(500));
+    handle.post(Command::Toggle);
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(let_go);
+    assert_eq!(state_of(handle.status()), State::Idle);
+}
+
+#[test]
+fn an_earbuds_tap_that_is_told_four_times_ends_the_yap_and_begins_none() {
+    let (handle, events, _, _) = start(&text("[audio]\nquiet_end = \"off\""), 1000);
+    handle.send(Command::Earbud);
+    wait_for(&events, |e| matches!(e, Event::Words(_)));
+    std::thread::sleep(core::GESTURE);
+    for _ in 0..4 {
+        handle.post(Command::Earbud);
+    }
+    assert_eq!(state_of(handle.status()), State::Idle);
+    // The next tap a person makes is one; and a key right after the end always was.
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(state_of(handle.send(Command::Earbud)), State::Listening);
+    assert_eq!(tap_to_end(&handle), State::Idle);
+    assert_eq!(state_of(handle.toggle()), State::Listening);
+}
+
+/// Is muted by the earbud it records with in the moment it begins.
+struct Muted;
+
+impl taptoyap::capture::Capture for Muted {
+    fn start(
+        &mut self,
+        tx: taptoyap::core::AudioTx,
+    ) -> taptoyap::Result<Box<dyn taptoyap::capture::CaptureGuard>> {
+        struct Guard;
+        impl taptoyap::capture::CaptureGuard for Guard {}
+        tx.end();
+        Ok(Box::new(Guard))
+    }
+}
+
+#[test]
+fn a_mute_ends_the_yap_at_once_since_it_would_go_on_deaf() {
+    let parts = Parts {
+        config: Config::from_toml(&text("")).unwrap(),
+        load: Box::new(|| Config::from_toml(&text(""))),
+        build: Box::new(|_| Ok((Box::new(StubEngine), Box::new(Muted)))),
+        sink: Box::new(Collect::default()),
+    };
+    let (handle, _join) = core::spawn(parts, Bus::new()).unwrap();
+    assert_eq!(state_of(handle.toggle()), State::Listening);
+    assert_eq!(state_of(handle.status()), State::Idle);
 }
 
 #[test]
@@ -401,7 +509,176 @@ fn a_stalled_capture_ends_the_yap_with_an_error() {
         unreachable!()
     };
     assert!(msg.contains("no audio"), "{msg}");
+    assert_eq!(failed(&events), "The microphone is silent");
     wait_for(&events, |e| *e == Event::State(State::Idle));
+}
+
+/// A yap of these chunks with the clicks on, so that its first 0.3 s are no speech to the judge, ended by `end`
+/// once all of them were heard: what was typed, and the events until the core is at rest.
+fn short_yap(chunks: Vec<Vec<f32>>, end: Command) -> (Vec<String>, Vec<Event>) {
+    let config = "[engine]\nname = \"stub\"\n[sounds]\nclicks = true\n";
+    let (bus, sink) = (Bus::new(), Collect::default());
+    let all = Duration::from_millis(20 * chunks.len() as u64);
+    let parts = Parts {
+        config: Config::from_toml(config).unwrap(),
+        load: Box::new(move || Config::from_toml(config)),
+        build: Box::new(move |_| {
+            let chunks = chunks.clone();
+            let go_on = true;
+            Ok((Box::new(StubEngine), Box::new(Scripted { chunks, go_on })))
+        }),
+        sink: Box::new(sink.clone()),
+    };
+    let (handle, _join) = core::spawn(parts, bus.clone()).unwrap();
+    let events = bus.subscribe();
+    assert_eq!(state_of(handle.toggle()), State::Listening);
+    wait_for(&events, |e| matches!(e, Event::Elapsed(d) if *d >= all));
+    std::thread::sleep(core::GESTURE);
+    handle.send(end);
+    let typed = sink.0.lock().unwrap().clone();
+    (typed, events.try_iter().collect())
+}
+
+#[test]
+fn a_yap_that_ends_by_itself_without_words_says_so_too() {
+    let (handle, events, sink) = scripted(|_| Box::new(StubEngine), room(20), true);
+    handle.toggle();
+    let mut wrong = false;
+    wait_for(&events, |e| {
+        wrong |= matches!(e, Event::Error(_) | Event::Failed(_));
+        *e == Event::Unheard
+    });
+    assert!(!wrong);
+    assert_eq!(state_of(handle.status()), State::Idle);
+    assert!(sink.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_yap_with_next_to_no_voice_types_nothing_and_says_so_without_an_error() {
+    for chunks in [room(500), [room(60), voice(60), room(300)].concat()] {
+        let (typed, events) = short_yap(chunks, Command::Toggle);
+        assert!(typed.is_empty(), "{typed:?}");
+        assert!(events.contains(&Event::Unheard));
+        let wrong = |e: &Event| matches!(e, Event::Error(_) | Event::Failed(_));
+        assert!(!events.iter().any(wrong), "{events:?}");
+    }
+    // Whoever switches the app off asked for no words.
+    let (_, events) = short_yap(room(500), Command::Off);
+    assert!(!events.contains(&Event::Unheard));
+}
+
+#[test]
+fn a_yap_that_ends_before_any_sound_came_tells_of_the_microphone_and_not_of_words() {
+    // A microphone that is still opening: it has neither sound nor a reason to give.
+    let (handle, events, sink) = scripted(|_| Box::new(StubEngine), Vec::new(), false);
+    handle.toggle();
+    assert_eq!(tap_to_end(&handle), State::Idle);
+    let told: Vec<Event> = events.try_iter().collect();
+    assert!(!told.contains(&Event::Unheard), "{told:?}");
+    let failed = Event::Failed("No sound came from the microphone".into());
+    assert_eq!(told.iter().filter(|e| **e == failed).count(), 1, "{told:?}");
+    assert!(told.iter().any(|e| matches!(e, Event::Error(_))));
+    assert!(sink.0.lock().unwrap().is_empty());
+}
+
+/// What the pop-up is told of a yap that failed.
+fn failed(events: &Receiver<Event>) -> String {
+    match wait_for(events, |e| matches!(e, Event::Failed(_))) {
+        Event::Failed(say) => say,
+        _ => unreachable!(),
+    }
+}
+
+/// A microphone that hands over its chunks and then breaks, or with none never opens.
+struct Broken(Vec<Vec<f32>>, taptoyap::Error);
+
+impl taptoyap::capture::Capture for Broken {
+    fn start(
+        &mut self,
+        tx: taptoyap::core::AudioTx,
+    ) -> taptoyap::Result<Box<dyn taptoyap::capture::CaptureGuard>> {
+        struct Guard;
+        impl taptoyap::capture::CaptureGuard for Guard {}
+        if self.0.is_empty() {
+            return Err(self.1.clone());
+        }
+        for chunk in &self.0 {
+            tx.send(chunk.clone());
+        }
+        tx.fail(self.1.clone());
+        Ok(Box::new(Guard))
+    }
+}
+
+/// A core whose microphone is `Broken`; from the second build on there is no engine either.
+fn broken(chunks: Vec<Vec<f32>>, why: taptoyap::Error) -> (Handle, Receiver<Event>, Collect) {
+    let (bus, sink, built) = (Bus::new(), Collect::default(), AtomicUsize::new(0));
+    let parts = Parts {
+        config: Config::from_toml(&text("")).unwrap(),
+        load: Box::new(|| Config::from_toml(&text("[audio]\nsource = \"another\""))),
+        build: Box::new(move |_| match built.fetch_add(1, Ordering::Relaxed) {
+            0 => Ok((
+                Box::new(StubEngine),
+                Box::new(Broken(chunks.clone(), why.clone())),
+            )),
+            _ => Err(taptoyap::Error::new("engine: the exact reason")),
+        }),
+        sink: Box::new(sink.clone()),
+    };
+    let (handle, _join) = core::spawn(parts, bus.clone()).unwrap();
+    (handle, bus.subscribe(), sink)
+}
+
+#[test]
+fn whatever_keeps_a_yap_from_starting_is_told_plainly_and_logged_exactly() {
+    let exact = |events: &Receiver<Event>, want: &str| {
+        wait_for(events, |e| matches!(e, Event::Error(m) if m == want));
+    };
+    let told = taptoyap::Error::new("capture: no such file").say("The tool is missing");
+    let untold = taptoyap::Error::new("capture: no such file");
+    for (why, say) in [
+        (told, "The tool is missing"),
+        (untold, "Can't open the microphone"),
+    ] {
+        let (handle, events, sink) = broken(Vec::new(), why);
+        let Reply::Err(reply) = handle.toggle() else {
+            panic!("a yap without a microphone")
+        };
+        assert_eq!(reply, "capture: no such file");
+        exact(&events, "capture: no such file");
+        assert_eq!(failed(&events), say);
+        assert_eq!(state_of(handle.status()), State::Idle);
+        // "Hear me" in the settings is told the same.
+        handle.hear(true);
+        assert_eq!(failed(&events), say);
+        // The next yap finds no engine: the same road.
+        assert!(matches!(handle.send(Command::Reload), Reply::Err(_)));
+        assert!(matches!(handle.toggle(), Reply::Err(_)));
+        assert_eq!(failed(&events), "The speech engine did not start");
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_microphone_that_breaks_is_told_and_the_words_so_far_are_typed() {
+    let why = taptoyap::Error::new("the stream ended").say("The microphone stopped");
+    for (chunks, typed) in [
+        ([room(300), voice(1500)].concat(), true),
+        (room(300), false),
+    ] {
+        let (handle, events, sink) = broken(chunks, why.clone());
+        handle.toggle();
+        wait_for(
+            &events,
+            |e| matches!(e, Event::Error(m) if m == "capture: the stream ended"),
+        );
+        assert_eq!(failed(&events), "The microphone stopped");
+        wait_for(&events, |e| *e == Event::State(State::Idle));
+        assert_eq!(!sink.0.lock().unwrap().is_empty(), typed);
+        // It was told why; that nothing was heard is no news.
+        handle.status();
+        assert!(!events.try_iter().any(|e| e == Event::Unheard));
+    }
 }
 
 #[test]
@@ -549,7 +826,7 @@ fn a_tidy_up_that_fails_keeps_the_words_as_heard() {
 
 #[test]
 fn the_capture_started_event_comes_with_the_first_sound_and_once() {
-    let (handle, events, _sink, _) = start(&text(""), 3);
+    let (handle, events, _sink, _) = start(&text("[audio]\nquiet_end = \"off\"\n"), 3);
     assert_eq!(state_of(handle.toggle()), State::Listening);
     let mut seen = 0;
     wait_for(&events, |e| {
@@ -557,7 +834,7 @@ fn the_capture_started_event_comes_with_the_first_sound_and_once() {
         matches!(e, Event::Elapsed(t) if *t >= Duration::from_secs(1))
     });
     assert_eq!(seen, 1);
-    assert_eq!(state_of(handle.toggle()), State::Idle);
+    assert_eq!(tap_to_end(&handle), State::Idle);
 }
 
 #[test]
@@ -565,14 +842,15 @@ fn the_click_guard_is_not_speech_but_the_engine_still_hears_it() {
     // Clicks on (the default): the first 300 ms after the first sound are not judged as speech,
     // yet all of them are read. A room chunk, eight of tone and the tick's length kept after the
     // last of it (the pause that seals the phrase is cut) are 10 chunks of a tenth of a second,
-    // one word each.
-    let (handle, events, sink, _) = start("[engine]\nname = \"stub\"\n", 8);
+    // one word each. The quiet does not end the yap: its audio comes faster than the clock.
+    let long = "[engine]\nname = \"stub\"\n[audio]\nquiet_end = \"off\"\n";
+    let (handle, events, sink, _) = start(long, 8);
     assert_eq!(state_of(handle.toggle()), State::Listening);
     wait_for(
         &events,
         |e| matches!(e, Event::Elapsed(t) if *t >= Duration::from_millis(1500)),
     );
-    assert_eq!(state_of(handle.toggle()), State::Idle);
+    assert_eq!(tap_to_end(&handle), State::Idle);
     let typed = sink.0.lock().unwrap().clone();
     assert_eq!(typed.len(), 1, "{typed:?}");
     assert!(typed[0].starts_with("<end:word1 "), "{typed:?}");
@@ -624,7 +902,7 @@ fn an_engine_that_reads_the_yap_whole_shows_no_preview_and_types_the_reading_onc
         count(e);
         matches!(e, Event::Elapsed(d) if *d >= Duration::from_secs(3))
     });
-    assert_eq!(state_of(handle.toggle()), State::Idle);
+    assert_eq!(tap_to_end(&handle), State::Idle);
     events.try_iter().for_each(|e| count(&e));
     assert_eq!(previews, 0);
     let typed = sink.0.lock().unwrap().clone();
@@ -731,9 +1009,10 @@ fn breaks_at_the_end(fault: Fault) {
     // A toggle that never comes back is the hang this guards against.
     let (done, back) = std::sync::mpsc::channel();
     let stopper = handle.clone();
+    std::thread::sleep(core::GESTURE);
     std::thread::spawn(move || done.send(stopper.toggle()));
     let reply = back
-        .recv_timeout(Duration::from_secs(60))
+        .recv_timeout(Duration::from_secs(90))
         .expect("the core hangs on the final reading");
     assert_eq!(state_of(reply), State::Idle);
     let typed = sink.0.lock().unwrap().clone();
@@ -753,7 +1032,7 @@ fn breaks_at_the_end(fault: Fault) {
         // The next yap runs on a model built again.
         assert_eq!(state_of(handle.toggle()), State::Listening);
         wait_for(&events, |e| matches!(e, Event::Words(_)));
-        assert_eq!(state_of(handle.toggle()), State::Idle);
+        assert_eq!(tap_to_end(&handle), State::Idle);
         assert_eq!(builds.load(Ordering::Relaxed), 2);
         assert_eq!(sink.0.lock().unwrap().len(), 2);
     }
@@ -802,7 +1081,7 @@ fn a_yap_ends_listening_and_listening_is_refused_during_a_yap_and_while_off() {
     assert_eq!(state_of(handle.toggle()), State::Listening);
     handle.hear(true); // refused: the yap is the one capture
     wait_for(&events, |e| matches!(e, Event::Words(_)));
-    assert_eq!(state_of(handle.toggle()), State::Idle);
+    assert_eq!(tap_to_end(&handle), State::Idle);
     let typed = sink.0.lock().unwrap().clone();
     assert_eq!(typed.len(), 1, "one yap, one text: {typed:?}");
 
@@ -865,11 +1144,13 @@ fn speech_that_reads_as_no_words_is_said_and_not_ended_as_done() {
         &events,
         |e| matches!(e, Event::Elapsed(d) if *d >= Duration::from_millis(1500)),
     );
-    assert_eq!(state_of(handle.toggle()), State::Idle);
+    assert_eq!(tap_to_end(&handle), State::Idle);
     let Event::Error(msg) = wait_for(&events, |e| matches!(e, Event::Error(_))) else {
         unreachable!()
     };
     assert!(msg.contains("no words"), "{msg}");
+    let said = "Could not make out what was said";
+    assert_eq!(failed(&events), said);
     assert!(sink.0.lock().unwrap().is_empty());
 }
 

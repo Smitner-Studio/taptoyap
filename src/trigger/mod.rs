@@ -20,7 +20,7 @@
 mod evdev;
 
 use crate::config::Config;
-use crate::control::Reply;
+use crate::control::{Command, Reply};
 use crate::core::Handle;
 use crate::event::{Bus, Event, State};
 use std::collections::HashSet;
@@ -243,8 +243,8 @@ impl Reader {
         self.devices.retain(|(p, _)| !gone.contains(p));
         if self.on {
             for _ in 0..taps {
-                // An error reply is the core's to publish; the next tap tries again.
-                let _ = self.handle.toggle();
+                // Posted and not waited for: the next tap must get its own time while the core still reads.
+                self.handle.post(Command::Earbud);
             }
         }
     }
@@ -256,14 +256,14 @@ mod tests {
     use super::evdev::{PLAY, event_bytes};
     use super::*;
     use crate::capture::StubCapture;
-    use crate::control::Command;
-    use crate::core::{self, Parts};
+    use crate::core::{self, GESTURE, Parts};
     use crate::transcribe::StubEngine;
     use crate::typing::Sink;
     use std::ffi::CString;
     use std::fs;
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
+    use std::sync::mpsc::{Sender, channel};
     use std::sync::{Arc, Mutex};
 
     const CEILING: Duration = Duration::from_secs(20);
@@ -287,6 +287,10 @@ mod tests {
 
     /// A core on the stub engine and the reader over a fake /dev/input and /sys.
     fn rig(name: &str) -> Rig {
+        rig_with(name, Box::new(Null))
+    }
+
+    fn rig_with(name: &str, sink: Box<dyn Sink>) -> Rig {
         let root = scratch(name);
         let (dev, sys) = (root.join("dev"), root.join("sys"));
         fs::create_dir_all(&dev).unwrap();
@@ -310,7 +314,7 @@ mod tests {
                         }),
                     ))
                 }),
-                sink: Box::new(Null),
+                sink,
             },
             bus.clone(),
         )
@@ -366,8 +370,12 @@ mod tests {
         }
     }
 
+    /// One end for the whole wait: a yap that goes on sends events all the time.
     fn wait_state(rig: &Rig, want: State) {
-        while let Ok(e) = rig.events.recv_timeout(CEILING) {
+        let end = Instant::now() + CEILING;
+        while let Some(left) = end.checked_duration_since(Instant::now())
+            && let Ok(e) = rig.events.recv_timeout(left)
+        {
             if e == Event::State(want) {
                 return;
             }
@@ -410,7 +418,44 @@ mod tests {
         assert!(!open_fds_to(&rig.dev.join("event3")));
         bt.write_all(&event_bytes(1, PLAY, 1)).unwrap();
         wait_state(&rig, State::Listening);
+        std::thread::sleep(GESTURE);
         bt.write_all(&event_bytes(1, PLAY, 1)).unwrap();
+        wait_state(&rig, State::Idle);
+        fs::remove_dir_all(rig.dev.parent().unwrap()).unwrap();
+    }
+
+    /// Keeps the core busy at the end of a yap until it is let go.
+    struct Busy(Sender<()>, Receiver<()>);
+
+    impl Sink for Busy {
+        fn end(&mut self, _: &str) {
+            let _ = self.0.send(());
+            let _ = self.1.recv();
+        }
+    }
+
+    #[test]
+    fn two_taps_made_while_the_core_is_busy_begin_a_yap_and_end_it() {
+        let ((ending, ended), (let_go, go)) = (channel(), channel());
+        let rig = rig_with("busy", Box::new(Busy(ending, go)));
+        let mut bt = plug(&rig, "event1", "0005");
+        rig.start();
+        until("grabbed", || *rig.grabs.lock().unwrap() == [true]);
+        bt.write_all(&event_bytes(1, PLAY, 1)).unwrap();
+        wait_state(&rig, State::Listening);
+        std::thread::sleep(GESTURE);
+        bt.write_all(&event_bytes(1, PLAY, 1)).unwrap();
+        ended.recv_timeout(CEILING).unwrap();
+        // A tap this soon after the one that ended a yap is taken for that one told again. Both times are the
+        // reader's, and it had read that one before the yap ended, so a slow machine only makes this longer.
+        std::thread::sleep(GESTURE);
+        // The core is busy with the first yap: tap, "okay", tap.
+        bt.write_all(&event_bytes(1, PLAY, 1)).unwrap();
+        std::thread::sleep(3 * GESTURE);
+        bt.write_all(&event_bytes(1, PLAY, 1)).unwrap();
+        std::thread::sleep(3 * TICK);
+        drop(let_go);
+        wait_state(&rig, State::Listening);
         wait_state(&rig, State::Idle);
         fs::remove_dir_all(rig.dev.parent().unwrap()).unwrap();
     }

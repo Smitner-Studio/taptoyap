@@ -1,14 +1,16 @@
 //! What macOS has in place of the Linux parts, behind the same seams (`trigger::start`, `Desk`). A
 //! part that is missing says so when it is asked for; none does nothing in silence.
 
-use objc2_app_kit::NSView;
+use objc2_app_kit::{NSView, NSWorkspace};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
 use objc2_foundation::NSBundle;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::null;
 use std::sync::OnceLock;
 
+pub mod asleep;
 mod clash;
 mod desk;
 mod earbud;
@@ -27,6 +29,15 @@ pub use notice::start_failed;
 /// started through a link is no bundle and has its signature all the same.
 pub fn bundled() -> bool {
     NSBundle::mainBundle().bundleIdentifier().is_some()
+}
+
+/// Where an installed app keeps its speech models, inside itself (`bundle.sh`). `None` for one built to
+/// stay in its checkout and for a bare binary: those take the folder the environment names.
+pub fn models() -> Option<PathBuf> {
+    let resources = NSBundle::mainBundle()
+        .resourcePath()
+        .filter(|_| bundled())?;
+    Some(PathBuf::from(resources.to_string()).join("models")).filter(|dir| dir.is_dir())
 }
 
 /// The app's identifier, in its Info.plist and its signature.
@@ -99,6 +110,17 @@ unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: &CFDictionary) -> u8;
 }
 
+/// Whether "Reduce motion" is on in System Settings.
+pub fn calm() -> bool {
+    // SAFETY: the getter takes nothing and returns a BOOL.
+    unsafe {
+        objc2::msg_send![
+            &*NSWorkspace::sharedWorkspace(),
+            accessibilityDisplayShouldReduceMotion
+        ]
+    }
+}
+
 /// Let every click through `window` to what is below, and draw no shadow round its clear edge.
 pub fn click_through(window: &gpui::Window) {
     let handle = HasWindowHandle::window_handle(window).map(|h| h.as_raw());
@@ -125,6 +147,8 @@ mod tests {
         assert!(!signed_as_app());
         // A question macOS cannot read is no answer, and that counts as the app.
         assert!(maybe_signed_as("\""));
+        // Nor does it take a folder that lies beside it for the app's own models.
+        assert_eq!(models(), None);
     }
 
     #[test]

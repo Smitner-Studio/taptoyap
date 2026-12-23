@@ -8,10 +8,10 @@
 //! work is behind `Desk` (`desk.rs`).
 //!
 //! - One paste per yap: the core hands over the whole text once the yap is over.
-//! - Modifiers: a paste waits 250 ms after the last trigger, so a Super still
+//! - Modifiers: on Linux a paste waits 250 ms after the last trigger, so a Super still
 //!   held from the double tap cannot turn the paste into Super+Ctrl+V. Release itself cannot be
 //!   read (no keyboard access, by design); the compositor bind fires on release, and the
-//!   trigger reaches the core right after it.
+//!   trigger reaches the core right after it. A paste on macOS names its own modifiers, so it goes at once.
 //! - Start window: with `only_start_window` on a desktop that tells (Hyprland, Sway, niri, KDE), the text
 //!   lands only while the window the yap started in has focus, and waits otherwise, which the
 //!   pop-up says (`Paste::Waiting`). Text still waiting 10 s after the yap ended goes to the
@@ -131,7 +131,10 @@ pub trait Desk: Send {
     }
 }
 
-const AFTER_TRIGGER: Duration = Duration::from_millis(250);
+/// On macOS the paste is a key press that carries its own modifiers (`macos/desk.rs`), whatever is held,
+/// and the trigger is Command going up: there is nothing to wait for.
+const AFTER_TRIGGER: Duration =
+    Duration::from_millis(if cfg!(target_os = "macos") { 0 } else { 250 });
 /// An app can take this long to ask for the clipboard after the paste key; none asked within it
 /// and the paste went nowhere.
 const READ_WITHIN: Duration = Duration::from_secs(2);
@@ -756,6 +759,19 @@ mod tests {
         assert_eq!(fake.0.lock().unwrap().keys, [true]);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_paste_does_not_wait_after_the_trigger_on_a_mac() {
+        let (fake, t0) = (Fake::default(), Instant::now());
+        let mut t = typist(&fake, TypingConfig::default(), t0);
+        t.begin();
+        t.triggered(t0);
+        t.end("hi".into(), t0);
+        t.tick(t0);
+        assert_eq!(fake.0.lock().unwrap().typed, ["hi"]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn nothing_is_pasted_until_250_ms_after_the_trigger() {
         let (fake, t0) = (Fake::default(), Instant::now());

@@ -18,13 +18,12 @@ use objc2_audio_toolbox::{
 };
 use objc2_core_audio::{
     AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
-    AudioObjectPropertyAddress, kAudioDevicePropertyDeviceIsRunningSomewhere,
-    kAudioDevicePropertyDeviceUID, kAudioDevicePropertyStreams, kAudioDevicePropertyTransportType,
-    kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
-    kAudioDeviceTransportTypeBuiltIn, kAudioHardwarePropertyDefaultInputDevice,
-    kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
-    kAudioObjectPropertyScopeInput, kAudioObjectSystemObject,
+    AudioObjectPropertyAddress, kAudioDevicePropertyDeviceUID, kAudioDevicePropertyStreams,
+    kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeBluetooth,
+    kAudioDeviceTransportTypeBluetoothLE, kAudioDeviceTransportTypeBuiltIn,
+    kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice,
+    kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMain, kAudioObjectPropertyName,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput, kAudioObjectSystemObject,
 };
 use objc2_core_audio_types::{
     AudioStreamBasicDescription, AudioStreamPacketDescription, AudioTimeStamp,
@@ -38,8 +37,6 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 
-/// How the core, and this file, begin an error that kept a yap from being heard.
-const PREFIX: &str = "capture:";
 const SAMPLE: u32 = size_of::<f32>() as u32;
 /// 20 ms, as on Linux.
 const BUFFER: u32 = SAMPLE_RATE / 50 * SAMPLE;
@@ -133,7 +130,7 @@ impl Capture for Microphone {
         // there until the guard, the sender, is dropped.
         std::thread::spawn(move || match record(source, tx.clone()) {
             Ok(_recording) => drop(stopped.recv()),
-            Err(e) => tx.fail(e.to_string()),
+            Err(e) => tx.fail(e),
         });
         Ok(Box::new(Open(guard)))
     }
@@ -304,19 +301,6 @@ pub fn ask() {
     let _ = rx.recv();
 }
 
-/// What the pop-up says of an error that kept a yap from being heard; other errors are not its
-/// business.
-pub fn problem(error: &str) -> Option<&'static str> {
-    if !error.starts_with(PREFIX) {
-        return None;
-    }
-    Some(match answer() {
-        3 if error.contains("could not") => "Can't open the microphone",
-        3 => "The microphone is silent",
-        _ => "Allow the microphone first",
-    })
-}
-
 /// Whether the person let this app hear the microphone.
 fn allowed() -> Result<()> {
     let why = match answer() {
@@ -325,7 +309,7 @@ fn allowed() -> Result<()> {
         0 => "open Tap to Yap.app: macOS gives the microphone to an app",
         _ => "allow the microphone in System Settings, Privacy & Security",
     };
-    Err(Error::new(format!("{PREFIX} {why}")))
+    Err(Error::new(format!("capture: {why}")).say("Allow the microphone first"))
 }
 
 /// The input devices, as (UID, name): the UID is what `audio.source` holds. Listing them opens
@@ -368,17 +352,13 @@ fn own() -> Option<String> {
         .and_then(|device| text(device, kAudioDevicePropertyDeviceUID))
 }
 
-/// Whether sound goes to a Bluetooth device, as it does with an earbud in use, and, unless the play
-/// control is `held` already, nothing plays there.
-pub fn earbud_out(held: bool) -> bool {
+/// Whether sound goes to a Bluetooth device, as it does with an earbud in use.
+pub fn earbud_in_use() -> bool {
     let system = kAudioObjectSystemObject as AudioObjectID;
-    one(system, kAudioHardwarePropertyDefaultOutputDevice).is_some_and(|out| {
-        let idle = || one(out, kAudioDevicePropertyDeviceIsRunningSomewhere) == Some(0);
-        bluetooth(out) && (held || idle())
-    })
+    one(system, kAudioHardwarePropertyDefaultOutputDevice).is_some_and(bluetooth)
 }
 
-fn bluetooth(device: AudioObjectID) -> bool {
+pub(super) fn bluetooth(device: AudioObjectID) -> bool {
     one(device, kAudioDevicePropertyTransportType).is_some_and(|by| {
         [
             kAudioDeviceTransportTypeBluetooth,
@@ -389,7 +369,7 @@ fn bluetooth(device: AudioObjectID) -> bool {
 }
 
 /// A property that is one u32, as an object id is.
-fn one(object: AudioObjectID, selector: u32) -> Option<u32> {
+pub(super) fn one(object: AudioObjectID, selector: u32) -> Option<u32> {
     let global = kAudioObjectPropertyScopeGlobal;
     ids(object, selector, global).first().copied()
 }
@@ -403,7 +383,7 @@ fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
 }
 
 /// A property that is a list of object ids; empty on any error.
-fn ids(object: AudioObjectID, selector: u32, scope: u32) -> Vec<AudioObjectID> {
+pub(super) fn ids(object: AudioObjectID, selector: u32, scope: u32) -> Vec<AudioObjectID> {
     let address = address(selector, scope);
     let mut bytes = 0u32;
     // SAFETY: the pointers are valid for the call.
@@ -436,7 +416,7 @@ fn ids(object: AudioObjectID, selector: u32, scope: u32) -> Vec<AudioObjectID> {
 }
 
 /// A property that is a string.
-fn text(object: AudioObjectID, selector: u32) -> Option<String> {
+pub(super) fn text(object: AudioObjectID, selector: u32) -> Option<String> {
     let address = address(selector, kAudioObjectPropertyScopeGlobal);
     let mut value: *mut CFString = null_mut();
     let mut bytes = size_of_val(&value) as u32;

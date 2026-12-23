@@ -26,11 +26,14 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often the grant is looked for while it is missing, since macOS announces it to nobody, and
 /// the earbud while its trigger is on.
 const CHECK: Duration = Duration::from_secs(2);
+/// How often the earbud's tap is taken back while its trigger is on: the longest that another app
+/// can keep it.
+const AGAIN: Duration = Duration::from_secs(1);
 
 /// Called once at start of `taptoyap run`, before the UI takes the main thread. Runs the
 /// double-tap and the earbud tap, and asks for the two things a yap needs of macOS: the
@@ -51,6 +54,7 @@ pub fn start(cfg: &Config, handle: &Handle, bus: &Bus) {
             eprintln!("taptoyap: no double-tap and no paste yet: {how}");
         }
         let (mut watching, mut holding) = (false, false);
+        let mut claimed = Instant::now();
         loop {
             if !allowed && trusted(false) {
                 allowed = true;
@@ -59,12 +63,12 @@ pub fn start(cfg: &Config, handle: &Handle, bus: &Bus) {
             let watch = on && allowed && wanted.super_double_tap;
             let earbud = on && wanted.bluetooth_tap;
             microphone::TAPPED.store(earbud, Ordering::Relaxed);
-            let hold = earbud && microphone::earbud_out(holding);
+            let hold = earbud && microphone::earbud_in_use();
             if std::mem::replace(&mut watching, watch) != watch {
                 if watch {
                     clash::tell();
                     if !microphone::refused() {
-                        notice::welcome();
+                        notice::welcome(&handle, wanted.bluetooth_tap);
                     }
                 }
                 let handle = watch.then(|| handle.clone());
@@ -73,11 +77,14 @@ pub fn start(cfg: &Config, handle: &Handle, bus: &Bus) {
             if std::mem::replace(&mut holding, hold) != hold {
                 let handle = hold.then(|| handle.clone());
                 DispatchQueue::main().exec_async(move || earbud::hold(handle));
+            } else if hold && claimed.elapsed() >= AGAIN {
+                claimed = Instant::now();
+                DispatchQueue::main().exec_async(earbud::again);
             }
             let event = if allowed && !earbud {
                 events.recv().map_err(|_| RecvTimeoutError::Disconnected)
             } else {
-                events.recv_timeout(CHECK)
+                events.recv_timeout(if hold { AGAIN } else { CHECK })
             };
             match event {
                 Ok(event) => {
@@ -200,7 +207,8 @@ mod tests {
     const NONE: NSEventModifierFlags = NSEventModifierFlags::empty();
 
     /// Run modifier changes, each at its ms, through real events and a real core, with no other
-    /// key pressed; whether a yap was running after each.
+    /// key pressed; whether a yap was running after each. While one runs the time between them passes, since
+    /// a yap's first moment is the clock's.
     fn yapping(changes: &[(u64, NSEventModifierFlags)]) -> Vec<bool> {
         let still: Vec<_> = changes.iter().map(|&(ms, flags)| (ms, flags, 7)).collect();
         counted(&still)
@@ -223,9 +231,13 @@ mod tests {
         };
         let (handle, _core) = spawn(parts, Bus::new()).unwrap();
         let key = Cell::default();
+        let (mut last, mut running) = (0, false);
         changes
             .iter()
             .map(|&(ms, flags, presses)| {
+                if running {
+                    std::thread::sleep(Duration::from_millis(ms - last));
+                }
                 let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
                     NSEventType::FlagsChanged,
                     NSPoint::ZERO,
@@ -240,7 +252,9 @@ mod tests {
                 )
                 .unwrap();
                 changed(&event, presses, &key, &handle);
-                handle.status().to_string().contains("state=listening")
+                last = ms;
+                running = handle.status().to_string().contains("state=listening");
+                running
             })
             .collect()
     }
@@ -256,6 +270,9 @@ mod tests {
             (9980, NONE),
         ];
         assert_eq!(yapping(&taps), [false, false, false, true, true, false]);
+        // A third press goes up 150 ms after the second: it is still the double tap. The next one ends the yap.
+        let third = [&taps[..4], &[(9350, COMMAND), (9430, NONE)], &taps[4..]].concat();
+        assert_eq!(yapping(&third)[3..], [true, true, true, true, false]);
         // Caps Lock being on is no other key.
         let locked = taps.map(|(ms, flags)| (ms, flags | CAPS));
         assert_eq!(yapping(&locked)[3..], [true, true, false]);
@@ -324,6 +341,34 @@ mod tests {
             (9000 + gap, COMMAND, c),
             (9000 + gap + held, NONE, d),
         ]
+    }
+
+    #[test]
+    fn a_window_managers_control_command_shortcut_starts_nothing_and_leaves_the_next_double_tap() {
+        const CONTROL: NSEventModifierFlags = NSEventModifierFlags::Control;
+        let both = COMMAND | CONTROL;
+        // The key itself may be missing from the count: a window manager can keep it to itself.
+        for (pressed, released) in [
+            (CONTROL, COMMAND),
+            (CONTROL, CONTROL),
+            (COMMAND, COMMAND),
+            (COMMAND, CONTROL),
+        ] {
+            let shortcut = [
+                (9000, pressed),
+                (9040, both),
+                (9200, released),
+                (9240, NONE),
+            ];
+            let again = shortcut.map(|(ms, flags)| (ms + 300, flags));
+            let taps = [(9700, COMMAND), (9760, NONE), (9900, COMMAND), (9960, NONE)];
+            let yaps = yapping(&[shortcut, again, taps].concat());
+            assert_eq!(
+                yaps.iter().position(|&on| on),
+                Some(11),
+                "{pressed:?} {released:?}"
+            );
+        }
     }
 
     #[test]

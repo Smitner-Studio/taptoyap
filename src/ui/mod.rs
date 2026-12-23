@@ -8,13 +8,16 @@
 //! GPUI thread answers by opening the panel (or, from the tray, closing it).
 
 mod card;
+pub(crate) mod feel;
 mod full;
+mod lemon;
 mod line;
 pub mod mark;
 #[cfg(target_os = "linux")]
 mod pointer;
 mod popup;
 mod settings;
+mod slide;
 pub mod sounds;
 #[cfg(target_os = "linux")]
 mod tray;
@@ -35,10 +38,12 @@ pub enum Wake {
     Quit,
 }
 
-/// How full a meter stands at an `Event::Level`, 0.0 to 1.0. It spans the levels the phrase judge
-/// works in: -50 dBFS is empty, 40 dB above that is full.
-pub fn level(rms: f32) -> f32 {
-    ((20.0 * rms.max(1e-6).log10() + 50.0) / 40.0).clamp(0.0, 1.0)
+/// Whether the person asked for less motion. Linux has no one place to ask, so there nobody has.
+fn calm() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::macos::calm();
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 /// Called once at start of `taptoyap run`, after the control socket serves. Blocks the main

@@ -298,17 +298,7 @@ impl Desk for WaylandDesk {
             };
             return portal.send(&portal::chord(mods, Key::V));
         }
-        let mut cmd = Command::new("wtype");
-        cmd.args(["-M", "ctrl"]);
-        if shift {
-            cmd.args(["-M", "shift"]);
-        }
-        cmd.args(["-k", "v"]);
-        if shift {
-            cmd.args(["-m", "shift"]);
-        }
-        cmd.args(["-m", "ctrl"]);
-        wtype(&mut cmd)
+        wtype(Command::new("wtype").args(paste_keys(shift)))
     }
 }
 
@@ -331,6 +321,18 @@ fn settled(
         }
     }
     last
+}
+
+/// Ctrl+V or Ctrl+Shift+V as `wtype` takes it. No Enter, here or after: in a terminal it would run
+/// what was heard before the person has read it.
+fn paste_keys(shift: bool) -> &'static [&'static str] {
+    if shift {
+        &[
+            "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl",
+        ]
+    } else {
+        &["-M", "ctrl", "-k", "v", "-m", "ctrl"]
+    }
 }
 
 fn wtype(cmd: &mut Command) -> Result<()> {
@@ -407,6 +409,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_paste_presses_v_once_and_nothing_else_so_never_enter() {
+        for (shift, mods) in [(false, vec!["ctrl"]), (true, vec!["ctrl", "shift"])] {
+            let keys = paste_keys(shift).chunks(2).collect::<Vec<_>>();
+            let all = |flag| keys.iter().filter(move |k| k[0] == flag).map(|k| k[1]);
+            assert_eq!(all("-k").collect::<Vec<_>>(), ["v"]);
+            assert_eq!(all("-M").collect::<Vec<_>>(), mods);
+            assert_eq!(all("-m").rev().collect::<Vec<_>>(), mods, "all let go");
+            assert_eq!(keys.len(), 1 + 2 * mods.len());
+        }
+    }
 
     #[test]
     fn the_hyprland_chord_names_its_window_and_refuses_odd_ids() {

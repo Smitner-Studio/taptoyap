@@ -1,26 +1,19 @@
-//! The Full pop-up's Glen (or Linda), "standing by": a dark silhouette between words that lights
-//! up while words arrive, one of a grid of baked head poses (`src/ui/popup/`) with a mouth sprite
-//! drawn on it. Nothing here draws a 3D scene.
-//! Motion follows the same rules as the minimal pop-up: a 150 ms fade, no flash, one size, and
-//! the mouth moves only on new words. The head follows the pointer: a critically damped spring
-//! carries it toward where the pointer is, through the baked poses, and it sways a touch on new
-//! words.
+//! The Full pop-up's lemon: dark while it sleeps, it wakes when it hears a sound over the room's own, moves
+//! with it (`feel.rs`) and looks at the pointer. `lemon.rs` draws it; this file keeps the picture. The head
+//! follows the pointer on a critically damped spring.
 
-use super::popup::FADE;
-use crate::persona::{PITCHES, Persona, YAWS};
-use gpui::{Image, ImageFormat, RenderImage, SvgRenderer};
-use serde::Deserialize;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use super::feel;
+use super::lemon::{self, Face};
+use gpui::RenderImage;
+use std::cell::Cell;
+use std::sync::Arc;
+use std::time::Instant;
 
 pub const WIDTH: f32 = 372.0;
 pub const HEIGHT: f32 = 68.0;
-/// The figure stays lit this long after the last words, so a breath does not dim him.
-const HOLD: Duration = Duration::from_millis(1500);
-/// The mouth moves this long after new words, a cycle of four frames at 12 per second.
-const TALK: Duration = Duration::from_millis(600);
-const MOUTH_FRAME: Duration = Duration::from_millis(83);
-/// The head turns all the way (30 degrees) when the pointer is `REACH` pixels to the side of the
+/// The lemon's cell in the card.
+pub const CELL: (f32, f32) = (72.0, 68.0);
+/// The head turns all the way when the pointer is `REACH` pixels to the side of the
 /// pop-up's centre, and not at all inside `DEAD_ZONE`, with no jump at its edge.
 const DEAD_ZONE: f32 = 60.0;
 const REACH: f32 = 600.0;
@@ -29,108 +22,48 @@ const REACH: f32 = 600.0;
 const DEAD_Y: f32 = 30.0;
 const REACH_UP: f32 = 500.0;
 const REACH_DOWN: f32 = 70.0;
+/// All the way, in radians: to the side, and up or down.
+const TURN: (f32, f32) = (0.52, 0.30);
 /// The head's spring: natural frequency in radians per second. Critically damped, so it never
 /// overshoots; it covers 95% of the way in about a third of a second.
 const SPRING: f32 = 9.0;
-/// Closer than this to the target, and slower than this, the spring is at rest.
+/// Closer than this to the target the spring is at rest.
 const SETTLED: f32 = 0.002;
-/// A baked pose gives way to the next only this far (in poses) past halfway to it, so a head
-/// resting on a boundary never flickers between two.
-const HYSTERESIS: f32 = 0.15;
-/// New words sway the head by this much of its range, settling in `SWAY_EASE`.
-const SWAY: f32 = 0.1;
-const SWAY_EASE: f32 = 0.2;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Mouth {
-    Closed,
-    Half,
-    Open,
-}
-
-/// Where a pose's mouth goes, in the 144x136 frame's pixels (y down), and how much to scale the
-/// front-facing sprite there (sx across, sy up and down).
-#[derive(Clone, Copy, Deserialize)]
-struct Anchor {
-    x: f32,
-    y: f32,
-    sx: f32,
-    sy: f32,
-}
-
-#[derive(Deserialize)]
-struct Anchors {
-    anchors: Vec<Vec<Anchor>>,
-}
-
-/// One figure, decoded: per pose (yaw, pitch) the silhouette and the lit frame, the three mouth
-/// sprites, the anchor of each pose's mouth and the shocked frame.
-struct Decoded {
-    poses: [[[Arc<RenderImage>; 2]; PITCHES]; YAWS],
-    mouths: [Arc<RenderImage>; 3],
-    anchors: [[Anchor; YAWS]; PITCHES],
-    shocked: Arc<RenderImage>,
-}
-
-/// A figure is decoded the first time it is wanted and kept for the life of the process, so the
-/// pop-up and the settings stage share one copy and a figure nobody picks is never decoded.
-static DECODED: [OnceLock<Decoded>; Persona::COUNT] = [const { OnceLock::new() }; Persona::COUNT];
-
-/// A mouth sprite and where it sits in the figure's cell, in the card's pixels.
-pub struct Sprite {
-    pub image: Arc<RenderImage>,
-    pub left: f32,
-    pub top: f32,
-    pub width: f32,
-    pub height: f32,
-}
+/// Two faces closer than this in every part look the same: no new picture.
+const SAME: f32 = 0.004;
 
 pub struct Stage {
-    svg: SvgRenderer,
-    /// How lit the figure is, 0.0 (silhouette) to 1.0.
-    pub lit: f32,
-    /// Shocked, both hands up: the whole of what is shown, in the place of the pose and the mouth.
+    /// Shocked: the words went nowhere.
     pub shocked: bool,
-    words_at: Option<Instant>,
-    /// The last new words or talking, which keeps the figure lit.
-    lit_at: Option<Instant>,
-    mouth: Mouth,
+    /// What the voice makes of the face, to the front.
+    face: Face,
     /// Where the pointer aims the head, each axis -1.0 to 1.0 (yaw: left to right; pitch: up to
     /// down), where the head is now and how fast it is moving.
     aim: (f32, f32),
     head: (f32, f32),
     speed: (f32, f32),
-    /// The baked pose on show (yaw, pitch), which follows the head with some hysteresis.
-    pose: (usize, usize),
-    /// The sway of the last new words, which settles back to 0.0, and the side of the next one.
-    sway: f32,
-    sway_left: bool,
+    /// Pixels to a point on the screen the card is on, as its last drawing found it.
+    scale: Cell<f32>,
+    /// The picture on show, the face and the scale it was drawn for, and the ones it replaced, which the
+    /// window still holds.
+    shown: Option<(Arc<RenderImage>, Face, f32)>,
+    old: Vec<Arc<RenderImage>>,
+    drawn: Option<Instant>,
 }
 
 impl Stage {
-    pub fn new(svg: SvgRenderer) -> Stage {
+    pub fn new() -> Stage {
         Stage {
-            svg,
-            lit: 0.0,
             shocked: false,
-            words_at: None,
-            lit_at: None,
-            mouth: Mouth::Closed,
+            face: Face::default(),
             aim: (0.0, 0.0),
             head: (0.0, 0.0),
             speed: (0.0, 0.0),
-            pose: (YAWS / 2, PITCHES / 2),
-            sway: 0.0,
-            sway_left: false,
+            scale: Cell::new(2.0),
+            shown: None,
+            old: Vec::new(),
+            drawn: None,
         }
-    }
-
-    /// New words arrived.
-    pub fn words(&mut self, now: Instant) {
-        self.words_at = Some(now);
-        self.lit_at = Some(now);
-        self.sway = if self.sway_left { -SWAY } else { SWAY };
-        self.sway_left = !self.sway_left;
     }
 
     /// Aim the head: yaw -1.0 at the left to 1.0 at the right, pitch -1.0 up to 1.0 down.
@@ -138,163 +71,121 @@ impl Stage {
         self.aim = (yaw.clamp(-1.0, 1.0), pitch.clamp(-1.0, 1.0));
     }
 
-    /// The phrase judge hears the speaker talking: the figure lights, the mouth waits for words.
-    pub fn heard(&mut self, now: Instant) {
-        self.lit_at = Some(now);
-    }
-
-    /// A new yap: back to the silhouette at once, before the window shows.
+    /// A new yap: asleep at once, before the window shows.
     pub fn reset(&mut self) {
-        self.lit = 0.0;
-        self.shocked = false;
-        self.words_at = None;
-        self.lit_at = None;
-        self.mouth = Mouth::Closed;
-        self.aim = (0.0, 0.0);
-        self.head = (0.0, 0.0);
-        self.speed = (0.0, 0.0);
-        self.pose = (YAWS / 2, PITCHES / 2);
-        self.sway = 0.0;
-    }
-
-    /// Whether the figure should be lit now.
-    fn talking(&self, now: Instant) -> bool {
-        self.lit_at.is_some_and(|t| now.duration_since(t) < HOLD)
-    }
-
-    fn mouth_at(&self, now: Instant) -> Mouth {
-        let Some(t) = self.words_at else {
-            return Mouth::Closed;
-        };
-        let since = now.duration_since(t);
-        if since >= TALK {
-            return Mouth::Closed;
-        }
-        match (since.as_millis() / MOUTH_FRAME.as_millis()) % 4 {
-            0 => Mouth::Open,
-            2 => Mouth::Closed,
-            _ => Mouth::Half,
-        }
-    }
-
-    /// Move the light, the head and the mouth on by `dt` seconds. True when what is drawn changed:
-    /// a head at rest on its pose asks for no frame.
-    pub fn step(&mut self, now: Instant, dt: f32) -> bool {
-        let target = if self.talking(now) { 1.0 } else { 0.0 };
-        let step = dt / FADE;
-        let lit = if self.lit < target {
-            (self.lit + step).min(target)
-        } else {
-            (self.lit - step).max(target)
-        };
-        let mouth = self.mouth_at(now);
-        spring(
-            &mut self.head.0,
-            &mut self.speed.0,
-            self.aim.0 + self.sway,
-            dt,
+        let (shown, old, scale) = (
+            self.shown.take(),
+            std::mem::take(&mut self.old),
+            self.scale.get(),
         );
-        spring(&mut self.head.1, &mut self.speed.1, self.aim.1, dt);
-        self.sway *= (-dt / SWAY_EASE).exp();
-        if self.sway.abs() < SETTLED {
-            self.sway = 0.0;
+        *self = Stage {
+            shown,
+            old,
+            scale: Cell::new(scale),
+            ..Stage::new()
+        };
+        self.draw();
+    }
+
+    /// Move the head on by `dt` seconds, and take the `face` the voice makes. True when there is a new
+    /// picture: a lemon at rest asks for none.
+    pub fn step(&mut self, now: Instant, dt: f32, face: Face) -> bool {
+        self.face = face;
+        for (x, v, to) in [
+            (&mut self.head.0, &mut self.speed.0, self.aim.0),
+            (&mut self.head.1, &mut self.speed.1, self.aim.1),
+        ] {
+            feel::spring(x, v, to, SPRING, SETTLED, dt);
         }
-        let pose = (
-            nearest(self.pose.0, self.head.0, YAWS),
-            nearest(self.pose.1, self.head.1, PITCHES),
-        );
-        let changed = lit != self.lit || mouth != self.mouth || pose != self.pose;
-        (self.lit, self.mouth, self.pose) = (lit, mouth, pose);
-        changed
+        if self
+            .drawn
+            .is_some_and(|at| now.duration_since(at) < feel::PICTURE)
+        {
+            return false;
+        }
+        let new = self.draw();
+        if new {
+            self.drawn = Some(now);
+        }
+        new
     }
 
-    /// Decode a figure now, so the first frame drawn finds it: a frame decoded while the card is
-    /// showing would let the silhouette flash through.
-    pub fn warm(&self, persona: Persona) {
-        self.decoded(persona);
+    /// The picture on show is not the one it should be: the next step draws it.
+    pub fn behind(&self) -> bool {
+        let shown = self.shown.as_ref();
+        shown.is_none_or(|(_, shown, _)| !same(shown, &self.face()))
     }
 
-    fn decoded(&self, persona: Persona) -> &'static Decoded {
-        DECODED[persona.index()].get_or_init(|| {
-            let image = |bytes: &[u8]| {
-                Image::from_bytes(ImageFormat::Png, bytes.to_vec())
-                    .to_image_data(self.svg.clone())
-                    .expect("a baked frame decodes")
+    /// How it looks now.
+    fn face(&self) -> Face {
+        if self.shocked {
+            return Face {
+                tilt: 0.15,
+                oh: 1.0,
+                eyes: 1.0,
+                wide: 1.0,
+                lit: 1.0,
+                ..Face::default()
             };
-            let art = persona.art();
-            let table: Anchors =
-                serde_json::from_str(art.anchors).expect("a baked pose table parses");
-            Decoded {
-                poses: art.poses.map(|yaw| yaw.map(|pose| pose.map(image))),
-                mouths: art.mouths.map(image),
-                anchors: std::array::from_fn(|p| std::array::from_fn(|y| table.anchors[p][y])),
-                shocked: image(art.shocked),
-            }
-        })
-    }
-
-    fn of(&self, persona: Persona) -> &'static [Arc<RenderImage>; 2] {
-        &self.decoded(persona).poses[self.pose.0][self.pose.1]
-    }
-
-    pub fn silhouette(&self, persona: Persona) -> Arc<RenderImage> {
-        self.of(persona)[0].clone()
-    }
-
-    pub fn lit_frame(&self, persona: Persona) -> Arc<RenderImage> {
-        self.of(persona)[1].clone()
-    }
-
-    /// The shocked frame: the figure lit, both hands up, its mouth open, as one picture.
-    pub fn shocked_frame(&self, persona: Persona) -> Arc<RenderImage> {
-        self.decoded(persona).shocked.clone()
-    }
-
-    /// The mouth as it is now, placed on the lit frame: at the pose's anchor, scaled and squashed
-    /// to the turn of the head. The frames are baked at twice the size they show.
-    pub fn mouth_sprite(&self, persona: Persona) -> Sprite {
-        let d = self.decoded(persona);
-        let image = d.mouths[self.mouth as usize].clone();
-        let a = d.anchors[self.pose.1][self.pose.0];
-        let size = image.size(0);
-        let (width, height) = (
-            size.width.0 as f32 * a.sx / 2.0,
-            size.height.0 as f32 * a.sy / 2.0,
-        );
-        Sprite {
-            image,
-            left: a.x / 2.0 - width / 2.0,
-            top: a.y / 2.0 - height / 2.0,
-            width,
-            height,
+        }
+        Face {
+            yaw: self.head.0 * TURN.0,
+            pitch: self.head.1 * TURN.1,
+            ..self.face
         }
     }
-}
 
-/// One step of a critically damped spring of rate `SPRING` carrying `x` (moving at `v`) toward
-/// `target` over `dt` seconds, in closed form so a long frame cannot make it overshoot. At rest
-/// it lands exactly on the target.
-fn spring(x: &mut f32, v: &mut f32, target: f32, dt: f32) {
-    let off = *x - target;
-    let carry = *v + SPRING * off;
-    let decay = (-SPRING * dt).exp();
-    *x = target + (off + carry * dt) * decay;
-    *v = (*v - SPRING * carry * dt) * decay;
-    if (*x - target).abs() < SETTLED && v.abs() < SETTLED {
-        *x = target;
-        *v = 0.0;
+    /// Draw the face, if it looks different from the one on show. True when it did.
+    pub fn draw(&mut self) -> bool {
+        let (face, scale) = (self.face(), self.scale.get());
+        if let Some((_, shown, at)) = &self.shown
+            && *at == scale
+            && same(shown, &face)
+        {
+            return false;
+        }
+        let side = |points: f32| (points * scale).round() as usize;
+        let (w, h) = (side(CELL.0), side(CELL.1));
+        let mut pixels = lemon::render(w, h, face);
+        // GPUI holds pictures as BGRA.
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let buffer = image::RgbaImage::from_raw(w as u32, h as u32, pixels).expect("w by h pixels");
+        let picture = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+        if let Some((old, ..)) = self.shown.replace((picture, face, scale)) {
+            self.old.push(old);
+        }
+        true
+    }
+
+    /// The picture to show on a screen with `scale` pixels to a point; one of another scale is drawn
+    /// anew at the next step.
+    pub fn picture(&self, scale: f32) -> Option<Arc<RenderImage>> {
+        self.scale.set(scale);
+        self.shown.as_ref().map(|(picture, ..)| picture.clone())
+    }
+
+    /// The pictures that are on show no more, for the window to let go: it keeps each it has drawn.
+    pub fn stale(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.old)
     }
 }
 
-/// The baked pose, of `n` along an axis, nearest to the head's place `head` (-1.0 to 1.0), staying
-/// on `current` until the head is `HYSTERESIS` past the halfway point to another.
-fn nearest(current: usize, head: f32, n: usize) -> usize {
-    let at = (head.clamp(-1.0, 1.0) + 1.0) / 2.0 * (n - 1) as f32;
-    if (at - current as f32).abs() > 0.5 + HYSTERESIS {
-        at.round() as usize
-    } else {
-        current
-    }
+fn same(a: &Face, b: &Face) -> bool {
+    [
+        a.yaw - b.yaw,
+        a.pitch - b.pitch,
+        a.tilt - b.tilt,
+        a.open - b.open,
+        a.oh - b.oh,
+        a.eyes - b.eyes,
+        a.wide - b.wide,
+        a.lit - b.lit,
+        a.squash - b.squash,
+    ]
+    .iter()
+    .all(|d| d.abs() < SAME)
 }
 
 /// How far the head turns toward a pointer `dx` pixels right of the pop-up's centre (negative:
@@ -317,220 +208,203 @@ pub fn facing_y(dy: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::{Capture, CaptureGuard};
+    use crate::config::Config;
+    use crate::core::{AudioTx, Parts};
+    use crate::event::{Bus, Event, State};
+    use crate::ui::card::Card;
+    use crate::ui::popup::FRAME;
+    use std::time::Duration;
 
-    fn stage() -> Stage {
-        Stage::new(SvgRenderer::new(Arc::new(())))
+    const DT: f32 = 0.033;
+    const TALKS: Face = Face {
+        yaw: 0.0,
+        pitch: 0.0,
+        tilt: 0.0,
+        open: 1.0,
+        oh: 0.0,
+        eyes: 0.0,
+        wide: 0.0,
+        lit: 1.0,
+        squash: 0.0,
+    };
+
+    /// Syllables of a voice at `db` dBFS, words apart, in a quiet room.
+    fn voice(db: f32) -> Vec<f32> {
+        const SYLLABLE: usize = 16 * 180;
+        let mut audio = noise(-80.0, 16 * 2000);
+        for (n, start) in [300, 480, 660, 1200, 1380].into_iter().enumerate() {
+            let pitch = 110.0 + 12.0 * n as f32;
+            let tone: Vec<f32> = (0..SYLLABLE)
+                .map(|i| {
+                    let t = i as f32 / 16000.0;
+                    let swell = (std::f32::consts::PI * i as f32 / SYLLABLE as f32).sin();
+                    let wave =
+                        |k: i32| (std::f32::consts::TAU * pitch * k as f32 * t).sin() / k as f32;
+                    swell.sqrt() * (1..12).map(wave).sum::<f32>()
+                })
+                .collect();
+            let gain = 10f32.powf((db - crate::phrase::db(&tone)) / 20.0);
+            for (sample, tone) in audio[16 * start..].iter_mut().zip(tone) {
+                *sample += gain * tone;
+            }
+        }
+        audio
     }
 
-    #[test]
-    fn every_figure_decodes() {
-        // A frame that is not a valid PNG would stop the app the first time it is drawn.
-        for p in Persona::all() {
-            stage().warm(p);
+    /// A steady noise at `db` dBFS.
+    fn noise(db: f32, samples: usize) -> Vec<f32> {
+        let mut state = 12345u32;
+        let gain = 10f32.powf(db / 20.0) * 3f32.sqrt();
+        (0..samples)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                gain * ((state >> 8) as f32 / (1u32 << 23) as f32 - 1.0)
+            })
+            .collect()
+    }
+
+    /// Sends the sound at once, in the chunks of a microphone.
+    struct Clip(Vec<f32>);
+    impl Capture for Clip {
+        fn start(&mut self, tx: AudioTx) -> crate::Result<Box<dyn CaptureGuard>> {
+            for chunk in self.0.chunks(320) {
+                tx.send(chunk.to_vec());
+            }
+            Ok(Box::new(Ended))
         }
     }
+    struct Ended;
+    impl CaptureGuard for Ended {}
+
+    /// A yap of `audio` through the core and the `card`: whether the judge heard a speaker, and how wide the mouth
+    /// is at the widest on the pictures.
+    fn shown_for(card: &mut Card, audio: Vec<f32>) -> (bool, f32) {
+        let chunks = audio.len() / 320;
+        let config = Config::from_toml("engine.name = \"stub\"\nsounds.clicks = false").unwrap();
+        let parts = Parts {
+            config,
+            load: Box::new(|| Ok(Config::default())),
+            build: Box::new(move |cfg| {
+                Ok((
+                    crate::transcribe::build(cfg)?,
+                    Box::new(Clip(audio.clone())),
+                ))
+            }),
+            sink: Box::new(crate::typing::StdoutSink),
+        };
+        let bus = Bus::new();
+        let events = bus.subscribe();
+        let (handle, _) = crate::core::spawn(parts, bus).unwrap();
+        handle.toggle();
+        std::thread::sleep(crate::core::GESTURE);
+        handle.toggle();
+        card.reset();
+        card.figure.picture(0.25);
+        let (mut now, mut levels) = (Instant::now(), 0);
+        let (mut heard, mut widest) = (false, 0f32);
+        for event in events {
+            if matches!(event, Event::State(State::Finishing)) {
+                break;
+            }
+            if matches!(event, Event::Level(_)) {
+                now += Duration::from_millis(20);
+                levels += 1;
+                card.tick(now, 0.02, true);
+                widest = widest.max(card.figure.shown.as_ref().unwrap().1.open);
+            }
+            heard |= event == Event::Talking;
+            card.event(&event, now);
+        }
+        assert_eq!(levels, chunks);
+        (heard, widest)
+    }
 
     #[test]
-    fn the_light_holds_after_words_then_fades_out_and_reset_clears_it() {
-        let t0 = Instant::now();
-        let mut s = stage();
-        s.words(t0);
-        s.step(t0, 1.0);
-        assert_eq!(s.lit, 1.0);
-        s.step(t0 + HOLD - Duration::from_millis(1), 1.0);
-        assert_eq!(s.lit, 1.0, "still lit just inside the hold");
-        s.step(t0 + HOLD, 1.0);
-        assert_eq!(s.lit, 0.0, "dark once the hold has passed");
-        s.words(t0 + HOLD);
-        s.step(t0 + HOLD, 1.0);
+    fn the_mouth_opens_for_every_voice_the_judge_hears_and_for_no_steady_noise() {
+        println!(
+            "| dBFS | judge hears | first yap | second yap | steady noise |\n|---|---|---|---|---|"
+        );
+        let mut failed = Vec::new();
+        for db in (-60..=-15).step_by(3) {
+            let mut card = Card::new();
+            let (heard, first) = shown_for(&mut card, voice(db as f32));
+            let (_, second) = shown_for(&mut card, voice(db as f32));
+            let (_, noise) = shown_for(&mut Card::new(), noise(db as f32, 16 * 2000));
+            println!("| {db} | {heard} | {first:.2} | {second:.2} | {noise:.2} |");
+            // A louder room than this passes for a voice until its floor is learnt.
+            if heard && first.min(second) < 0.4 || db < -36 && noise > 0.0 {
+                failed.push(db);
+            }
+            assert!(heard || db < -50, "the judge heard nothing at {db} dBFS");
+        }
+        assert!(failed.is_empty(), "at {failed:?} dBFS");
+    }
+
+    #[test]
+    fn a_new_yap_begins_asleep_at_once_and_a_shock_shows() {
+        let mut s = Stage::new();
+        assert!(s.step(Instant::now(), DT, TALKS));
         s.reset();
-        assert_eq!(s.lit, 0.0);
-        assert!(!s.talking(t0 + HOLD));
+        assert_eq!(s.shown.as_ref().unwrap().1, Face::default());
+        s.shocked = true;
+        assert!(s.step(Instant::now(), DT, Face::default()));
+        assert_eq!(s.shown.as_ref().unwrap().1.oh, 1.0);
     }
 
     #[test]
-    fn talking_without_words_lights_the_figure_and_leaves_the_mouth_closed() {
-        let t0 = Instant::now();
-        let mut s = stage();
-        s.heard(t0);
-        s.step(t0, 1.0);
-        assert_eq!(s.lit, 1.0, "speech lights him");
-        assert_eq!(s.mouth_at(t0), Mouth::Closed, "no words, no moving mouth");
-        s.step(t0 + HOLD, 1.0);
-        assert_eq!(s.lit, 0.0, "quiet dims him");
-    }
-
-    #[test]
-    fn the_mouth_moves_only_just_after_words() {
-        let t0 = Instant::now();
-        let mut s = stage();
-        assert_eq!(s.mouth_at(t0), Mouth::Closed, "closed before any words");
-        s.words(t0);
-        assert_eq!(s.mouth_at(t0), Mouth::Open);
-        assert_eq!(s.mouth_at(t0 + MOUTH_FRAME), Mouth::Half);
-        assert_eq!(s.mouth_at(t0 + MOUTH_FRAME * 2), Mouth::Closed);
-        assert_eq!(
-            s.mouth_at(t0 + TALK),
-            Mouth::Closed,
-            "closed after a moment"
+    fn a_picture_that_comes_too_soon_after_the_last_waits_and_is_not_forgotten() {
+        let (mut s, now) = (Stage::new(), Instant::now());
+        assert!(s.step(now, DT, TALKS));
+        assert!(!s.step(now + feel::PICTURE / 2, DT, Face::default()) && s.behind());
+        assert!(s.step(now + feel::PICTURE, DT, Face::default()) && !s.behind());
+        assert!(
+            !s.step(now + feel::PICTURE * 2, DT, Face::default()),
+            "at rest"
         );
     }
 
     #[test]
-    fn step_reports_a_change_only_when_something_changed() {
-        let t0 = Instant::now();
-        let mut s = stage();
-        assert!(!s.step(t0, 0.033), "nothing to draw before words");
-        s.words(t0);
-        assert!(s.step(t0, 0.033), "the light starts to rise");
-        s.step(t0, 1.0);
-        let later = t0 + TALK + Duration::from_millis(1);
-        s.step(later, 0.033);
-        assert!(!s.step(later, 0.033), "lit and mouth closed: unchanged");
+    fn a_picture_is_drawn_at_the_screens_scale_and_the_replaced_ones_are_given_back() {
+        let mut s = Stage::new();
+        s.draw();
+        let size = |s: &Stage| s.shown.as_ref().unwrap().0.size(0).width.0;
+        assert_eq!(size(&s), 144);
+        s.picture(1.0);
+        assert!(s.step(Instant::now(), DT, Face::default()));
+        assert_eq!(size(&s), 72);
+        assert_eq!(s.stale().len(), 1);
+        assert!(s.stale().is_empty());
     }
 
     #[test]
     fn the_head_turns_only_beyond_the_dead_zone_and_never_past_full() {
         assert_eq!(facing(0.0), 0.0);
+        assert_eq!(facing(DEAD_ZONE), 0.0);
+        assert!(facing(DEAD_ZONE + 1.0) > 0.0 && facing(DEAD_ZONE + 1.0) < 0.01);
+        assert_eq!((facing(REACH * 3.0), facing(-REACH * 3.0)), (1.0, -1.0));
         assert_eq!(
-            facing(DEAD_ZONE),
-            0.0,
-            "still ahead at the edge of the dead zone"
+            (facing_y(-REACH_UP * 2.0), facing_y(REACH_DOWN * 2.0)),
+            (-1.0, 1.0)
         );
-        assert!(facing(DEAD_ZONE + 50.0) > 0.0 && facing(-DEAD_ZONE - 50.0) < 0.0);
-        assert_eq!(facing(REACH), 1.0);
-        assert_eq!(
-            facing(-5.0 * REACH),
-            -1.0,
-            "a pointer far away turns him no further"
-        );
-    }
-
-    /// Run the stage for `secs` at 60 frames a second, noting the head's place each frame.
-    fn run(s: &mut Stage, secs: f32) -> Vec<f32> {
-        let t0 = Instant::now();
-        (0..(secs * 60.0) as usize)
-            .map(|_| {
-                s.step(t0, 1.0 / 60.0);
-                s.head.0
-            })
-            .collect()
+        assert_eq!(facing_y(-DEAD_Y), 0.0);
     }
 
     #[test]
     fn the_head_springs_to_the_aim_without_overshoot_and_comes_to_rest_on_it() {
-        let mut s = stage();
-        s.look(1.0, -1.0);
-        let path = run(&mut s, 3.0);
-        assert!(
-            path.windows(2).all(|w| w[1] >= w[0]),
-            "it only ever moves toward the aim"
-        );
-        assert!(path.iter().all(|x| *x <= 1.0), "no overshoot");
-        assert!(path[10] < 0.9, "it eases rather than jumping");
-        assert_eq!(
-            (s.head, s.speed),
-            ((1.0, -1.0), (0.0, 0.0)),
-            "at rest on it"
-        );
-        assert_eq!(
-            s.pose,
-            (YAWS - 1, 0),
-            "the farthest pose, up and to the right"
-        );
-    }
-
-    #[test]
-    fn a_long_frame_cannot_make_the_spring_overshoot() {
-        let (mut x, mut v) = (0.0, 0.0);
-        spring(&mut x, &mut v, 1.0, 10.0);
-        assert!((0.0..=1.0).contains(&x));
-        let (mut x, mut v) = (0.0, 5.0);
-        spring(&mut x, &mut v, 1.0, 0.0);
-        assert_eq!((x, v), (0.0, 5.0), "no time, no change");
-    }
-
-    #[test]
-    fn a_head_at_rest_asks_for_no_frame_until_the_pointer_moves() {
-        let t0 = Instant::now();
-        let mut s = stage();
-        s.look(0.6, 0.3);
-        run(&mut s, 3.0);
-        assert!(!s.step(t0, 1.0 / 60.0), "settled: nothing changed");
-        assert!(!s.step(t0, 1.0 / 60.0));
-        s.look(-0.6, 0.3);
-        let asked = (0..120).filter(|_| s.step(t0, 1.0 / 60.0)).count();
-        assert!(asked > 0, "it moves again");
-        run(&mut s, 3.0);
-        assert!(!s.step(t0, 1.0 / 60.0), "and rests again");
-    }
-
-    #[test]
-    fn the_head_passes_through_every_yaw_pose_in_order_and_never_flickers_back() {
-        let mut s = stage();
-        s.look(1.0, 0.0);
-        let t0 = Instant::now();
-        let mut seen = vec![s.pose.0];
-        for _ in 0..300 {
-            s.step(t0, 1.0 / 60.0);
-            if seen.last() != Some(&s.pose.0) {
-                seen.push(s.pose.0);
+        for dt in [DT, 1.0] {
+            let mut s = Stage::new();
+            s.look(1.0, -0.5);
+            let mut now = Instant::now();
+            for _ in 0..60 {
+                now += FRAME;
+                let before = s.head.0;
+                s.step(now, dt, Face::default());
+                assert!(s.head.0 >= before && s.head.0 <= 1.0, "{}", s.head.0);
             }
-        }
-        let all: Vec<usize> = (YAWS / 2..YAWS).collect();
-        assert_eq!(
-            seen, all,
-            "one pose after another, none skipped or repeated"
-        );
-        s.reset();
-        assert_eq!(s.pose, (YAWS / 2, PITCHES / 2));
-    }
-
-    #[test]
-    fn a_head_resting_on_a_pose_boundary_stays_on_its_pose() {
-        // Halfway between poses 4 and 5 of 9, jittering a little either side.
-        let half = (4.5 / 8.0) * 2.0 - 1.0;
-        let mut at = 4;
-        for jitter in [0.0, 0.02, -0.02, 0.03, -0.03, 0.02] {
-            at = nearest(at, half + jitter, YAWS);
-            assert_eq!(at, 4, "held by the hysteresis");
-        }
-        assert_eq!(
-            nearest(4, half + 0.2, YAWS),
-            5,
-            "past the margin it moves on"
-        );
-    }
-
-    #[test]
-    fn the_pointer_aims_up_and_down_as_well_as_to_the_sides() {
-        assert_eq!(facing_y(0.0), 0.0);
-        assert_eq!(facing_y(-DEAD_Y), 0.0, "close above is still level");
-        assert!(facing_y(-DEAD_Y - 100.0) < 0.0, "above looks up");
-        assert_eq!(facing_y(-REACH_UP), -1.0);
-        assert_eq!(
-            facing_y(-5.0 * REACH_UP),
-            -1.0,
-            "no further than all the way up"
-        );
-        assert!(
-            facing_y(30.0) > 0.0 && facing_y(30.0) < 1.0,
-            "a little below looks a little down"
-        );
-        assert_eq!(facing_y(REACH_DOWN), 1.0);
-    }
-
-    #[test]
-    fn every_pose_has_an_anchor_and_the_mouth_sits_inside_the_frame() {
-        for p in Persona::all() {
-            let s = stage();
-            let d = s.decoded(p);
-            for row in &d.anchors {
-                for a in row {
-                    assert!((0.0..144.0).contains(&a.x) && (0.0..136.0).contains(&a.y));
-                    assert!(a.sx > 0.0 && a.sy > 0.0);
-                }
-            }
+            assert_eq!(s.head, (1.0, -0.5));
+            let more = s.step(now + FRAME, dt, Face::default());
+            assert!(!more, "at rest it asks for no picture");
         }
     }
 }

@@ -8,7 +8,6 @@
 //! names a file path (`key_file`), read on every call: an environment variable would reach every
 //! child process (wl-copy, wtype, hyprctl).
 
-use crate::persona::Persona;
 use crate::words::{self, Word};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -43,6 +42,9 @@ pub enum EngineKind {
     /// transcribe.cpp Whisper large-v3-turbo on the GPU (Vulkan, CPU fallback), the default: it
     /// spelled better than Parakeet on the studio test set (word error 14% against 20%).
     Whisper,
+    /// transcribe.cpp Cohere Transcribe 2.0 Nano on the GPU (CPU fallback), told that it hears
+    /// English. It takes no studio words.
+    Cohere,
     /// An OpenAI-compatible transcription endpoint.
     Endpoint,
     /// Canned words, for tests and development.
@@ -54,10 +56,10 @@ pub enum EngineKind {
 #[serde(default, deny_unknown_fields)]
 pub struct EngineConfig {
     pub name: EngineKind,
-    /// Whisper and Parakeet: the path of a model file, overriding the Nix-pinned one (unset uses
+    /// The local engines: the path of a model file, overriding the Nix-pinned one (unset uses
     /// the packaged one). The endpoint engine: the server's speech model, else `endpoint.model`.
     pub model: Option<String>,
-    /// Whisper and Parakeet: the sha256 of the file `model` names, when it is not a pinned model.
+    /// The local engines: the sha256 of the file `model` names, when it is not a pinned model.
     pub model_sha256: Option<String>,
 }
 
@@ -77,7 +79,7 @@ pub struct AudioConfig {
     /// Name of the capture source; unset is the default source.
     pub source: Option<String>,
     /// A yap ends after this many seconds without words: `quiet_end = 3` (the default), or
-    /// `quiet_end = "off"` so only a tap stops it.
+    /// `quiet_end = "off"` so only a tap stops it. Before the first words it waits at least ten.
     pub quiet_end: QuietEnd,
 }
 
@@ -183,7 +185,9 @@ pub enum PopupStyle {
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
     pub popup: PopupStyle,
-    pub persona: Persona,
+    /// The figure that 0.2.0 and before showed. Read and kept, so that an old file loads and that
+    /// version still finds its own; nothing here uses it.
+    pub persona: Option<String>,
     pub tray: bool,
 }
 
@@ -191,7 +195,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         UiConfig {
             popup: PopupStyle::Full,
-            persona: Persona::default(),
+            persona: None,
             tray: true,
         }
     }
@@ -262,8 +266,12 @@ impl Config {
         let at = |e: &dyn std::fmt::Display| Error::new(format!("{}: {e}", path.display()));
         let cfg = match std::fs::read_to_string(path) {
             Ok(text) => {
+                let marked = marked_engine(&text);
                 let (text, old) = without_words_table(&text);
-                let cfg = Config::from_toml(&text).map_err(|e| at(&e))?;
+                let mut cfg = Config::from_toml(&text).map_err(|e| at(&e))?;
+                if let Some(name) = marked {
+                    cfg.engine.name = name;
+                }
                 if let Some(old) = old {
                     // A failed write must not stop the app: [words] stays in the file and the
                     // next load tries again, and the migration is safe to repeat.
@@ -304,15 +312,26 @@ impl Config {
     /// changes (or a key that is removed) later reaches a user who never chose it. The file is
     /// rewritten whole: comments and key order are not kept, the old file's mode is, and a
     /// symlinked `config.toml` is replaced by a regular file.
+    ///
+    /// Tap to Yap 0.2.0 does not start with an engine or a key it does not know, so Cohere is
+    /// written as a comment, `ENGINE_MARK`, which 0.2.0 skips and its next save drops.
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
         let ser = |e: toml::ser::Error| Error::new(format!("config: {e}"));
-        let mut table = toml::Table::try_from(self).map_err(ser)?;
+        let mark = self.engine.name == EngineKind::Cohere && self.engine.model.is_none();
+        let mut plain = self.clone();
+        if mark {
+            plain.engine.name = EngineConfig::default().name;
+        }
+        let mut table = toml::Table::try_from(&plain).map_err(ser)?;
         prune(
             &mut table,
             &toml::Table::try_from(Config::default()).map_err(ser)?,
         );
-        let text = toml::to_string_pretty(&table).map_err(ser)?;
+        let mut text = toml::to_string_pretty(&table).map_err(ser)?;
+        if mark {
+            text.insert_str(0, ENGINE_MARK);
+        }
         let io = |e: std::io::Error| Error::new(format!("{}: {}", path.display(), e));
         std::fs::create_dir_all(path.parent().unwrap_or(Path::new("."))).map_err(io)?;
         let tmp = path.with_extension("toml.tmp");
@@ -386,6 +405,19 @@ impl Config {
         }
         Ok(())
     }
+}
+
+const ENGINE_MARK: &str = "# Speech engine: cohere (Tap to Yap reads this line; 0.2.0, which does \
+not know this engine, skips it)\n";
+
+/// The engine that `save` put into a comment. A name or a model that the file sets goes first.
+fn marked_engine(text: &str) -> Option<EngineKind> {
+    let set = |key| {
+        toml::from_str::<toml::Table>(text)
+            .is_ok_and(|t| t.get("engine").and_then(|e| e.get(key)).is_some())
+    };
+    let marked = text.starts_with("# Speech engine: cohere ");
+    (marked && !set("name") && !set("model")).then_some(EngineKind::Cohere)
 }
 
 /// Remove every entry of `table` that equals the same entry of `defaults`, and the tables that
@@ -520,7 +552,7 @@ mod tests {
         assert_eq!(cfg.typing.paste_key, PasteKey::CtrlShiftV);
         assert_eq!(cfg.typing.terminals, ["studio.dropdown"]);
         assert_eq!(cfg.ui.popup, PopupStyle::Minimal);
-        assert_eq!(cfg.ui.persona, Persona::named("linda").unwrap());
+        assert_eq!(cfg.ui.persona.as_deref(), Some("linda"));
         assert_eq!(
             cfg.endpoint.key_file,
             Some(PathBuf::from("/run/secrets/taptoyap-key"))
@@ -548,10 +580,6 @@ mod tests {
         assert!(Config::from_toml("[audio]\nquiet_end = 0").is_err());
         assert!(Config::from_toml("[audio]\nquiet_end = \"never\"").is_err());
         assert!(Config::from_toml("[engine]\nname = \"vosk\"").is_err());
-        let said = Config::from_toml("[ui]\npersona = \"zed\"")
-            .unwrap_err()
-            .to_string();
-        assert!(said.contains("known: glen, linda"), "{said}");
         // The key never rides in the environment (every child process would get it).
         assert!(Config::from_toml("[endpoint]\nkey_env = \"K\"").is_err());
     }
@@ -684,7 +712,7 @@ mod tests {
         cfg.audio.source = Some("mic".into());
         cfg.typing.only_start_window = false;
         cfg.trigger.super_double_tap = false;
-        cfg.ui.persona = Persona::named("linda").unwrap();
+        cfg.ui.persona = Some("linda".into());
         cfg.ui.tray = false;
         cfg.endpoint.timeout_secs = 20;
         cfg.tidy.prompt = Some("Tidy this.".into());
@@ -692,6 +720,46 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(Config::from_toml(&text).unwrap(), cfg);
         assert!(!path.with_extension("toml.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What 0.2.0 needs to start after somebody tried the new engine here and went back.
+    #[test]
+    fn a_newer_engine_is_a_comment_to_0_2_0() {
+        let dir = std::env::temp_dir().join(format!("taptoyap-engine-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let read = || std::fs::read_to_string(&path).unwrap();
+        let engine = || Config::load(&path).unwrap().engine.name;
+
+        let mut cfg = Config::default();
+        cfg.engine.name = EngineKind::Cohere;
+        cfg.sounds.clicks = false;
+        cfg.save(&path).unwrap();
+        assert_eq!(read(), format!("{ENGINE_MARK}[sounds]\nclicks = false\n"));
+        let plain = Config::from_toml(&read()).unwrap();
+        assert_eq!(plain.engine, EngineConfig::default());
+        assert_eq!(Config::load(&path).unwrap(), cfg);
+
+        // The rewrite that moves an old [words] table out keeps the choice.
+        let words = format!("{ENGINE_MARK}[words]\nstudio = [\"Glen\"]\n");
+        std::fs::write(&path, words).unwrap();
+        assert_eq!(engine(), EngineKind::Cohere);
+        assert_eq!(read(), ENGINE_MARK);
+        assert_eq!(engine(), EngineKind::Cohere);
+
+        // An engine or a model that the file sets goes first.
+        for (text, name) in [
+            ("[engine]\nname = \"whisper\"\n", EngineKind::Whisper),
+            ("[engine]\nmodel = \"/m/w.gguf\"\n", EngineKind::Whisper),
+            ("[engine]\nname = \"parakeet\"\n", EngineKind::Parakeet),
+        ] {
+            std::fs::write(&path, format!("{ENGINE_MARK}{text}")).unwrap();
+            assert_eq!(engine(), name, "{text}");
+        }
+
+        cfg.engine.name = EngineKind::Whisper;
+        cfg.save(&path).unwrap();
+        assert_eq!(read(), "[sounds]\nclicks = false\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

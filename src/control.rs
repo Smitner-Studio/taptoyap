@@ -6,10 +6,11 @@
 //! Reply: `ok state=<state> elapsed_ms=<n> engine=<name> words=<n> skipped=<n>`, then
 //! ` earbud=on` while the earbud tap is on (macOS), then ` first_skip=<line N: why>` when a line of the words file was skipped (it runs to the end of the
 //! line), or `err <message>`; a script splits on spaces and `=`. `toggle` while off is not an error: it is ignored and the reply says
-//! `state=off`. Clients are short-lived `taptoyap <verb>` runs, compositor binds and scripts.
+//! `state=off`. One in the first 0.3 s of a yap does not end it (`core::GESTURE`), and the reply says `state=listening`. Clients are short-lived `taptoyap <verb>` runs, compositor binds and scripts.
 
 use crate::core::Handle;
 use crate::event::State;
+use crate::transcribe::LONGEST_READ;
 use crate::{Error, Result};
 use std::ffi::OsString;
 use std::fs::File;
@@ -34,6 +35,8 @@ pub enum Command {
     /// the core applies the double-tap rule (`trigger::tap`).
     TapDown(u64),
     TapUp(u64),
+    /// An earbud's tap: `Toggle`, but the log can name it. Said inside the process only.
+    Earbud,
     /// Another key or a click took part in the taps so far, so they are no double-tap (`macos/trigger.rs`).
     /// Said inside the process only: the socket does not take it.
     TapCancel,
@@ -59,6 +62,7 @@ impl std::fmt::Display for Command {
             Command::TapDown(ms) => write!(f, "tap down {ms}"),
             Command::TapUp(ms) => write!(f, "tap up {ms}"),
             Command::TapCancel => f.write_str("tap cancel"),
+            Command::Earbud => f.write_str("earbud"),
         }
     }
 }
@@ -208,12 +212,25 @@ fn user_temp_dir() -> Option<OsString> {
 
 /// The longest a stop (Quit, a signal) waits for the last text to land: a text waiting for a
 /// window that never comes goes to the clipboard after ten seconds. A takeover's TERM grace
-/// (`lock`) is this plus a margin, so it never kills a hand-over that is still allowed to finish.
+/// (`lock`) counts this in, so it never kills a hand-over that is still allowed to finish.
 pub const QUIT_WAIT: Duration = Duration::from_secs(15);
+
+/// How long the core can be busy with a yap that ended because of one read that hangs: until that is given up,
+/// and then the tidy-up of the words the pop-up showed (`endpoint.timeout_secs`, 10 s unless set). A shorter yap's is
+/// given up sooner. Every wait for the core is this and what else comes before the answer, with 5 s to spare:
+/// `REPLY_WITHIN` for a client, `TERM_GRACE` for a newer instance, which also waits for the typist. The last is written out
+/// where no code can take it from here: `share/macos/open.sh` and `TimeoutStopSec` in `nix/hm-module.nix`.
+const BUSY: Duration = LONGEST_READ.saturating_add(Duration::from_secs(10));
+const SPARE: Duration = Duration::from_secs(5);
+/// How long a client waits for the instance's reply. A core stuck for good must not hold every
+/// script's process for ever.
+const REPLY_WITHIN: Duration = BUSY.saturating_add(SPARE);
+/// How long a newer instance leaves the one before it to quit.
+const TERM_GRACE: Duration = BUSY.saturating_add(QUIT_WAIT).saturating_add(SPARE);
 
 /// Take the instance lock, `taptoyap.lock` beside the socket, for the life of the returned file.
 /// The newest instance wins: a holder in another process (a stray of any version, with or without
-/// a tray) gets TERM and, after `QUIT_WAIT` and 5 s, KILL, then this takes the lock, so an old instance never
+/// a tray) gets TERM and, after `TERM_GRACE`, KILL, then this takes the lock, so an old instance never
 /// blocks a start. The holder's pid is the one the kernel lists for the flock in `/proc/locks`;
 /// macOS has no such list, so there a second instance is refused and the first one stays.
 pub fn lock(socket: &Path) -> Result<File> {
@@ -226,7 +243,7 @@ pub fn lock(socket: &Path) -> Result<File> {
     };
     eprintln!("taptoyap: replacing the instance already running (pid {pid})");
     let graces = [
-        (libc::SIGTERM, QUIT_WAIT + Duration::from_secs(5)),
+        (libc::SIGTERM, TERM_GRACE),
         (libc::SIGKILL, Duration::from_secs(2)),
     ];
     for (signal, wait) in graces {
@@ -330,11 +347,6 @@ fn connect(path: &Path) -> Result<Option<UnixStream>> {
         ))),
     }
 }
-
-/// How long a client waits for the instance's reply. A yap that is ending is read and tidied
-/// first, which takes longer than any other command; a core stuck for good must not hold every
-/// compositor bind's process for ever.
-const REPLY_WITHIN: Duration = Duration::from_secs(30);
 
 /// Send one command to the instance listening at `path`: its reply line, or the message of an
 /// `err` reply as the error. `None` when no instance listens there.
@@ -593,6 +605,14 @@ mod tests {
             at("FLOCK", 5, major, minor, 1)
         );
         assert_eq!(find(&mixed), Some(900));
+    }
+
+    #[test]
+    fn whoever_waits_for_the_core_waits_longer_than_a_read_that_hangs() {
+        let tidy = crate::config::Config::default().endpoint.timeout_secs;
+        let busy = LONGEST_READ + Duration::from_secs(tidy.into());
+        assert!(REPLY_WITHIN > busy, "a client");
+        assert!(TERM_GRACE > busy + QUIT_WAIT, "a newer instance");
     }
 
     #[test]

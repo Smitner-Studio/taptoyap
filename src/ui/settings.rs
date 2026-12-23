@@ -7,10 +7,11 @@
 //! own: the look is layout and type. One type scale (title 16, section 12, label 13, helper 11),
 //! one 4 px grid, labels and controls on two shared column edges, sections told apart by
 //! whitespace and a quiet heading. At the top sits the stage: the pop-up itself, drawn by the
-//! same code as the real one (`card.rs`), which Style and Figure change at once, and which moves
+//! same code as the real one (`card.rs`), which Style changes at once, and which moves
 //! with the voice while "Hear me" is on.
 
 use super::card::{self, Card};
+use super::feel;
 use super::pointer;
 use super::popup::FRAME;
 use crate::Result;
@@ -20,12 +21,12 @@ use crate::control::Command;
 use crate::core::Handle;
 use crate::endpoint;
 use crate::event::{Event, State};
-use crate::persona::{PITCHES, Persona, YAWS};
+use crate::transcribe::packaged;
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Div, Entity, FocusHandle, FontWeight, Image,
-    ImageFormat, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
-    Render, SharedString, Styled, WeakEntity, Window, WindowBounds, WindowOptions, deferred, div,
-    img, point, prelude::*, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, Context, Div, Entity, FocusHandle, FontWeight,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, SharedString,
+    Styled, WeakEntity, Window, WindowBounds, WindowOptions, deferred, div, point, prelude::*, px,
+    size,
 };
 #[cfg(target_os = "linux")]
 use gpui::{WindowBackgroundAppearance, layer_shell::*};
@@ -152,7 +153,7 @@ const LABEL: f32 = 32. * UNIT;
 const ROW: f32 = 8. * UNIT;
 const PANEL_W: f32 = 2. * COLUMN + 8. * UNIT + 2. * MARGIN;
 const PANEL_H: f32 = 840.;
-/// The stage's backdrop, which the Style and Figure controls sit beside: the rest of the row.
+/// The stage's backdrop, which the Style control sits beside: the rest of the row.
 const STAGE_W: f32 = 102. * UNIT;
 const STAGE_H: f32 = 36. * UNIT;
 /// The "Hear me" button's width: the same whichever word it shows.
@@ -172,7 +173,7 @@ const PAD: f32 = 20.;
 
 /// What the trigger section says under its switches.
 const TRIGGERS: &str = if cfg!(target_os = "macos") {
-    "Either starts a yap, and one more tap ends it. The earbud tap works with a Bluetooth earbud while no other app plays; the keyboard's play key then does the same."
+    "Either starts a yap, and one more tap ends it. With the earbud tap on, a tap on a Bluetooth earbud always yaps, also while music plays, and the keyboard's play key does the same. Tested with AirPods Pro; other Bluetooth earbuds should work."
 } else {
     "Earbud: one tap starts a yap, the next stops it."
 };
@@ -316,7 +317,6 @@ pub fn watched(slot: &Slot, event: &Event, now: Instant, cx: &mut App) {
 }
 
 /// Whether an open panel's "Hear me" has asked for the microphone.
-#[cfg(target_os = "macos")]
 pub fn hearing(slot: &Slot, cx: &App) -> bool {
     let view = slot.borrow().as_ref().and_then(|(_, view)| view.upgrade());
     view.is_some_and(|view| view.read(cx).hearing)
@@ -355,10 +355,9 @@ type Boxes = Rc<Vec<(Entity<InputState>, TextSetter)>>;
 /// What picking a dropdown's choice does.
 type Act = Rc<dyn Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>)>;
 
-/// One choice of a dropdown: its label, a picture if it has one, and what picking it does.
+/// One choice of a dropdown: its label, and what picking it does.
 struct Choice {
     label: SharedString,
-    face: Option<Arc<Image>>,
     act: Act,
 }
 
@@ -374,7 +373,6 @@ enum Pick {
     Engine,
     Quiet,
     Style,
-    Figure,
     ModelId,
 }
 
@@ -401,8 +399,6 @@ pub struct SettingsView {
     models: Models,
     /// The address and key file the model list was last asked of.
     asked: Option<(Option<String>, Option<PathBuf>)>,
-    /// Each figure's face, for the figure picker, in the table's order.
-    faces: Vec<Arc<Image>>,
     focus: FocusHandle,
     /// The stage: the pop-up's card, which the core's events move.
     card: Card,
@@ -499,7 +495,10 @@ impl SettingsView {
             })
             .detach();
         }
-        let face = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
+        // The stage shows it before anything moves, at this screen's scale.
+        let mut card = Card::new();
+        card.figure.picture(window.scale_factor());
+        card.figure.draw();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut view = SettingsView {
@@ -510,11 +509,8 @@ impl SettingsView {
             sources: capture::sources(),
             models: Models::Idle,
             asked: None,
-            faces: Persona::all()
-                .map(|p| face(p.art().poses[YAWS / 2][PITCHES / 2][1]))
-                .collect(),
             focus,
-            card: Card::new(cx.svg_renderer()),
+            card,
             hearing: false,
             voice: Instant::now(),
             core: state,
@@ -548,15 +544,15 @@ impl SettingsView {
         self.ticking = true;
         self.last = Instant::now();
         cx.spawn(async move |this, cx| {
-            while let Ok(true) = this.update(cx, |view, cx| view.tick(cx)) {
-                cx.background_executor().timer(FRAME).await;
+            while let Ok(Some(frame)) = this.update(cx, |view, cx| view.tick(cx)) {
+                cx.background_executor().timer(frame).await;
             }
         })
         .detach();
     }
 
-    /// Move the stage on: the wave, the light and the head. True while something still moves.
-    fn tick(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Move the stage on: the bars and the figure. The time to the next frame, while there is one.
+    fn tick(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
         let now = Instant::now();
         // The quiet that ends a yap ends "Hear me" too.
         if self.hearing
@@ -570,8 +566,13 @@ impl SettingsView {
         if self.card.tick(now, dt, full) {
             cx.notify();
         }
-        self.ticking = self.hearing || self.card.figure.lit > 0.0 || !self.card.quiet();
+        for picture in self.card.figure.stale() {
+            cx.drop_image(picture, None);
+        }
+        let awake = self.card.moves(full);
+        self.ticking = self.hearing || awake;
         self.ticking
+            .then_some(if awake { feel::FRAME } else { FRAME })
     }
 
     /// The core said something (see `watched`).
@@ -585,19 +586,23 @@ impl SettingsView {
                 if *state == State::Listening {
                     self.hearing = false;
                     self.card.reset();
+                } else {
+                    self.card.settle();
                 }
                 cx.notify();
                 self.animate(cx);
             }
-            Event::Error(e) if self.hearing => {
+            Event::Failed(say) if self.hearing => {
                 self.hearing = false;
-                self.problem = Some(e.clone());
+                self.problem = Some(say.clone());
                 cx.notify();
             }
             event if self.card.event(event, now) => {
                 cx.notify();
                 self.animate(cx);
             }
+            // A sound during a yap wakes the stage too.
+            _ if self.card.moves(false) => self.animate(cx),
             _ => {}
         }
     }
@@ -715,7 +720,7 @@ impl SettingsView {
             (t.popover, t.border, t.list_hover)
         };
         let rows = choices.into_iter().enumerate().map(|(i, choice)| {
-            let Choice { label, face, act } = choice;
+            let Choice { label, act } = choice;
             div()
                 .id(("choice", i))
                 .h(px(7. * UNIT))
@@ -734,7 +739,6 @@ impl SettingsView {
                         cx.notify();
                     }),
                 )
-                .children(face.map(|f| picture(f, 6. * UNIT)))
                 .child(div().truncate().child(label))
         });
         deferred(
@@ -757,17 +761,16 @@ impl SettingsView {
         .with_priority(1)
     }
 
-    /// A dropdown showing `current` (a label, and a face if the choices have them); its list opens
+    /// A dropdown showing `label`; its list opens
     /// over what lies below. A disabled one is dimmed and does nothing.
     fn select(
         &self,
         pick: Pick,
-        current: (SharedString, Option<Arc<Image>>),
+        label: SharedString,
         choices: Vec<Choice>,
         enabled: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (label, face) = current;
         let (line, field, quiet, radius) = {
             let t = cx.theme();
             (t.input, t.background, t.muted_foreground, t.radius)
@@ -786,7 +789,6 @@ impl SettingsView {
                 d.cursor_pointer()
                     .on_mouse_down(MouseButton::Left, self.opener(pick, cx))
             })
-            .children(face.map(|f| picture(f, 6. * UNIT)))
             .child(div().flex_1().truncate().child(label))
             .child(div().flex_none().text_color(quiet).child("▾"));
         let open = enabled && self.open == Some(pick);
@@ -810,14 +812,12 @@ impl SettingsView {
         }
         let mut choices = vec![Choice {
             label: "The default".into(),
-            face: None,
             act: set(|c| c.audio.source = None),
         }];
         choices.extend(listed.iter().map(|(name, description)| {
             let name = Some(name.clone());
             Choice {
                 label: description.clone().into(),
-                face: None,
                 act: set(move |c| c.audio.source = name.clone()),
             }
         }));
@@ -830,22 +830,23 @@ impl SettingsView {
         };
         row(
             "Microphone",
-            self.select(Pick::Microphone, (current, None), choices, true, cx),
+            self.select(Pick::Microphone, current, choices, true, cx),
         )
     }
 
     fn engine(&self, cx: &mut Context<Self>) -> Div {
         let cfg = &self.model.read(cx).cfg;
         let now = cfg.engine.name;
-        let mut engines = vec![("Whisper, on this computer".to_string(), EngineKind::Whisper)];
-        // The Mac app carries Whisper's model alone, and does not start without the one it is told
-        // to use.
-        if cfg!(target_os = "linux") || now == EngineKind::Parakeet {
-            engines.push((
-                "Parakeet, on this computer".to_string(),
-                EngineKind::Parakeet,
-            ));
-        }
+        // The app does not start without the model it is told to use, so only what is there is offered.
+        let mut engines: Vec<_> = [
+            ("Whisper", EngineKind::Whisper),
+            ("Cohere", EngineKind::Cohere),
+            ("Parakeet", EngineKind::Parakeet),
+        ]
+        .into_iter()
+        .filter(|&(_, kind)| kind == now || packaged(cfg, kind))
+        .map(|(name, kind)| (format!("{name}, on this computer"), kind))
+        .collect();
         // A file that names another engine says so instead of passing for Whisper.
         match now {
             EngineKind::Endpoint => {
@@ -863,13 +864,12 @@ impl SettingsView {
             .into_iter()
             .map(|(label, kind)| Choice {
                 label: label.into(),
-                face: None,
                 act: set(move |c| c.engine.name = kind),
             })
             .collect();
         row(
             "Speech engine",
-            self.select(Pick::Engine, (current.into(), None), choices, true, cx),
+            self.select(Pick::Engine, current.into(), choices, true, cx),
         )
     }
 
@@ -886,7 +886,6 @@ impl SettingsView {
             .iter()
             .map(|&secs| Choice {
                 label: name(secs).into(),
-                face: None,
                 act: set(move |c| {
                     c.audio.quiet_end = match secs {
                         Some(s) => QuietEnd::Secs(s),
@@ -897,16 +896,13 @@ impl SettingsView {
             .collect();
         row(
             "Stop after quiet",
-            self.select(Pick::Quiet, (name(now).into(), None), choices, true, cx),
+            self.select(Pick::Quiet, name(now).into(), choices, true, cx),
         )
     }
 
-    /// The pop-up's style, and under Full the figure in it.
-    fn popup(&self, cx: &mut Context<Self>) -> [Div; 2] {
-        let (now, persona) = {
-            let ui = &self.model.read(cx).cfg.ui;
-            (ui.popup, ui.persona)
-        };
+    /// The pop-up's style.
+    fn popup(&self, cx: &mut Context<Self>) -> Div {
+        let now = self.model.read(cx).cfg.ui.popup;
         let styles = [
             ("Full", PopupStyle::Full),
             ("Super minimal", PopupStyle::Minimal),
@@ -915,7 +911,6 @@ impl SettingsView {
             .iter()
             .map(|&(label, style)| Choice {
                 label: label.into(),
-                face: None,
                 act: set(move |c| c.ui.popup = style),
             })
             .collect();
@@ -923,32 +918,13 @@ impl SettingsView {
             .iter()
             .find(|(_, s)| *s == now)
             .map_or("", |(l, _)| l);
-        let style = self.select(Pick::Style, (current.into(), None), choices, true, cx);
-        let choices = Persona::all()
-            .map(|p| Choice {
-                label: p.label().into(),
-                face: Some(self.faces[p.index()].clone()),
-                act: set(move |c| c.ui.persona = p),
-            })
-            .collect();
-        let face = Some(self.faces[persona.index()].clone());
-        let figure = self.select(
-            Pick::Figure,
-            (persona.label().into(), face),
-            choices,
-            now == PopupStyle::Full,
-            cx,
-        );
-        [style, figure]
+        self.select(Pick::Style, current.into(), choices, true, cx)
     }
 
     /// The stage: the pop-up as the real one draws it, and what changes it.
     fn stage(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let (popup, persona) = {
-            let ui = &self.model.read(cx).cfg.ui;
-            (ui.popup, ui.persona)
-        };
-        let [style, figure] = self.popup(cx);
+        let popup = self.model.read(cx).cfg.ui.popup;
+        let style = self.popup(cx);
         let (backdrop, radius) = {
             let t = cx.theme();
             (t.muted, t.radius)
@@ -957,7 +933,7 @@ impl SettingsView {
         let card = div()
             .w(px(width))
             .h(px(height))
-            .child(self.card.render(popup, persona, 1.0, window));
+            .child(self.card.render(popup, 1.0, window));
         // The card sits where the Full card's height leaves room for both styles, so the well
         // never changes size.
         let well = div()
@@ -994,7 +970,6 @@ impl SettingsView {
             .flex_col()
             .gap(px(2. * UNIT))
             .child(stacked("Style", style))
-            .child(stacked("Figure", figure))
             .child(self.flag(
                 "clicks",
                 "Audio feedback",
@@ -1005,7 +980,7 @@ impl SettingsView {
         section("Pop-up", cx)
             .child(div().flex().gap(px(8. * UNIT)).child(well).child(side))
             .child(helper(
-                "This is the pop-up itself. Pick a style or a figure and it changes here.",
+                "This is the pop-up itself. Pick a style and it changes here.",
                 cx,
             ))
     }
@@ -1099,7 +1074,6 @@ impl SettingsView {
                         let id = id.clone();
                         Choice {
                             label: id.clone().into(),
-                            face: None,
                             act: Rc::new(move |this, window, cx| {
                                 this.texts[MODEL]
                                     .input
@@ -1184,11 +1158,16 @@ fn credits(cx: &App) -> Div {
 }
 
 /// Each model's name, its licence and converter, and where it came from.
-const CREDITS: [(&str, &str, &str); 2] = [
+const CREDITS: [(&str, &str, &str); 3] = [
     (
         "Whisper large-v3-turbo",
         "OpenAI, MIT licence, Copyright (c) 2022 OpenAI. Converted to GGUF Q5_K_M.",
         "https://huggingface.co/openai/whisper-large-v3-turbo",
+    ),
+    (
+        "Cohere Transcribe 2.0 Nano",
+        "Cohere Labs, Apache 2.0 (https://www.apache.org/licenses/LICENSE-2.0). Converted to GGUF Q8_0; the weights were not retrained.",
+        "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano",
     ),
     (
         "Parakeet TDT 0.6B v3",
@@ -1207,6 +1186,18 @@ fn section(title: &str, cx: &App) -> Div {
             .text_color(cx.theme().muted_foreground)
             .child(title.to_uppercase()),
     )
+}
+
+/// What the engine in use does not do, for the line under it: nothing is lost without a word.
+fn limits(cfg: &Config) -> Option<String> {
+    if cfg.engine.name != EngineKind::Cohere {
+        return None;
+    }
+    let english = "Hears English only; Whisper knows other languages.";
+    Some(match cfg.words.len() {
+        0 => english.to_string(),
+        n => format!("{english} It does not read your words list ({n}); Whisper does."),
+    })
 }
 
 /// A line of helper text, which says one thing about the rows above it.
@@ -1232,14 +1223,6 @@ fn row_at(label: &'static str, label_w: f32, control: impl IntoElement) -> Div {
         .gap(px(2. * UNIT))
         .child(div().w(px(label_w - 2. * UNIT)).flex_none().child(label))
         .child(div().flex_1().min_w(px(0.)).child(control))
-}
-
-/// A face, `side` px square.
-fn picture(face: Arc<Image>, side: f32) -> impl IntoElement {
-    img(face)
-        .size(px(side))
-        .flex_none()
-        .object_fit(ObjectFit::Contain)
 }
 
 /// Apply what the text boxes hold, in one save. An empty box is an unset value.
@@ -1298,6 +1281,7 @@ impl Render for SettingsView {
                     .child(self.microphone(cx))
                     .child(helper(MICROPHONE, cx))
                     .child(self.engine(cx))
+                    .children(limits(&self.model.read(cx).cfg).map(|text| helper(&text, cx)))
                     .child(self.quiet(cx)),
             );
         let right = column().child(self.tidy(cx));
@@ -1493,6 +1477,16 @@ mod tests {
         assert!(grip.lost(t + Duration::from_secs(12)));
         // A second loss is not a second leaving.
         assert!(!grip.lost(t + Duration::from_secs(13)));
+    }
+
+    #[test]
+    fn an_engine_that_ignores_the_words_list_says_so() {
+        let mut cfg = Config::default();
+        assert_eq!(limits(&cfg), None);
+        cfg.engine.name = EngineKind::Cohere;
+        assert!(!limits(&cfg).unwrap().contains("words list"), "it is empty");
+        cfg.words = vec![crate::words::Word::new("NixOS")];
+        assert!(limits(&cfg).unwrap().contains("words list (1)"));
     }
 
     #[test]

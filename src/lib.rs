@@ -10,7 +10,8 @@ pub mod error;
 pub mod event;
 #[cfg(target_os = "macos")]
 mod macos;
-pub mod persona;
+#[cfg(target_os = "linux")]
+mod notify;
 pub mod phrase;
 mod tap;
 pub mod tidy;
@@ -25,7 +26,10 @@ pub mod words;
 
 pub use error::{Error, Result};
 #[cfg(target_os = "macos")]
-pub use macos::{bundled, signed_as_app, start_failed, trigger};
+pub use macos::{asleep, bundled, signed_as_app, start_failed, trigger};
+
+#[cfg(target_os = "linux")]
+pub use notify::start_failed;
 
 /// Whether this process is the Mac app, which holds permissions of its own.
 #[cfg(not(target_os = "macos"))]
@@ -43,4 +47,9 @@ pub fn signed_as_app() -> bool {
 /// program can start it with what it likes, and would borrow its permissions through one.
 pub(crate) fn debug_var(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name).filter(|_| !signed_as_app())
+}
+
+/// `TAPTOYAP_TRACE`: say on stderr what is read.
+pub(crate) fn traced() -> bool {
+    debug_var("TAPTOYAP_TRACE").is_some()
 }

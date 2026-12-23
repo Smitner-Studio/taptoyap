@@ -67,8 +67,15 @@ pub enum Event {
     /// The preview: `sure` is a finished phrase, `tentative` the guess for what is being said.
     /// Nothing here is typed; the yap's final text is read once at its end.
     Words(Words),
-    /// A problem a person should know about; the core keeps running.
+    /// A problem a person should know about, in its exact words; the core keeps running.
     Error(String),
+    /// A yap did not start, was stopped by something else than its person, or could not all be read: the
+    /// one plain sentence for that (`Error::plain`). An `Error` with the exact words went before it.
+    Failed(String),
+    /// A yap is over in which nothing was said, as far as could be heard, whatever ended it but `Off`. Nothing has
+    /// failed: what has is told as `Failed`, and this does not follow it; a yap in which no sound came at all is
+    /// `Failed` too.
+    Unheard,
     /// What became of the ended yap's words (see `Paste`). Never carries the words.
     Paste(Paste),
     /// A reload applied this config (the settings window and the tray redraw from it).

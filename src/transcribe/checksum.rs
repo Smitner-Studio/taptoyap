@@ -8,8 +8,9 @@ use std::io::Read;
 use std::path::Path;
 
 /// The models of `nix/models.nix`, whatever their file is called.
-const PINNED: [&str; 2] = [
+const PINNED: [&str; 3] = [
     "06fc9923c09fb3ae878ea12c34d1be3ed18fad039ab14b4b045c7b6c40af56b2", // Whisper large-v3-turbo
+    "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89", // Cohere Transcribe 2.0 Nano
     "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7", // Parakeet TDT 0.6B v3
 ];
 
@@ -82,6 +83,9 @@ mod tests {
             assert!(nix.contains(&format!("sha256 = \"{sum}\"")), "{sum}");
         }
         assert_eq!(nix.matches("sha256 = \"").count(), PINNED.len());
-        assert!(read("README.md").contains(PINNED[0]));
+        // Whisper and Cohere, which its install text fetches.
+        for sum in &PINNED[..2] {
+            assert!(read("README.md").contains(sum), "{sum}");
+        }
     }
 }

@@ -1,20 +1,20 @@
-//! The pop-up: a dark card at the bottom centre with a grey meter, the timer and one line of the
+//! The pop-up: a dark card at the bottom centre with a yellow meter, the timer and one line of the
 //! newest words, in one of two styles: the Super minimal capsule, or the Full card with a figure
-//! (`full.rs`) that stands by in the dark and lights up while words arrive. A layer-shell
+//! (`full.rs`) that sleeps in the dark and wakes when somebody speaks. A layer-shell
 //! overlay that never takes focus and lets every click through. It obeys the motion rules: a
-//! 150 ms fade, no slide, no flash, fixed-width timer digits, a voice wave that scrolls off slowly, one
+//! 150 ms fade, no slide, no flash, fixed-width timer digits, bars that spring with the voice, one
 //! size in every state. This file is the window and its fade; the card it shows is `card.rs`, which
 //! the settings panel's stage draws as well.
 
 use super::Wake;
 use super::card::{self, Card};
+use super::feel;
 use super::full;
 use super::pointer::Pointer;
 use super::settings;
 use crate::config::{Config, PopupStyle};
 use crate::core::Handle;
 use crate::event::{Event, Paste, State};
-use crate::persona::Persona;
 #[cfg(target_os = "macos")]
 use gpui::WindowKind;
 #[cfg(target_os = "linux")]
@@ -29,12 +29,15 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 pub(super) const FADE: f32 = 0.150;
-pub(super) const FRAME: Duration = Duration::from_millis(33);
+pub(in crate::ui) const FRAME: Duration = Duration::from_millis(33);
 /// How often the pointer is asked for while the Full card shows: ten times a second. The head's
 /// spring carries it smoothly between answers, at frame rate.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// How long the pop-up stays to say the words were not pasted.
 const UNPASTED_SHOWN: Duration = Duration::from_secs(4);
+/// How long it says that it heard nothing, and how.
+const UNHEARD_SHOWN: Duration = Duration::from_secs(2);
+const UNHEARD: &str = "I heard no words";
 /// How long the card outlasts a yap whose words are being pasted: a beat more than the paste
 /// waits for the trigger's key to be up.
 const PASTING: Duration = Duration::from_millis(350);
@@ -71,7 +74,7 @@ struct Popup {
     /// the focused monitor, because no output is named (wlr-layer-shell: null output).
     window: Option<Rc<Cell<Option<AnyWindowHandle>>>>,
     /// What the open window draws: fixed for the whole yap, so it never changes size mid-yap.
-    look: (PopupStyle, Persona),
+    look: PopupStyle,
     looked: Instant,
     /// The monitor the yap began on, asked for once. Gone while an answer is being fetched.
     pointer: Option<Pointer>,
@@ -79,6 +82,8 @@ struct Popup {
     waiting: bool,
     /// The words were not pasted: the pop-up says so until then.
     unpasted_until: Option<Instant>,
+    /// Until when the card says `UNHEARD`.
+    unheard_until: Option<Instant>,
     /// The yap is over and its paste is on its way: the card stays until then, so a paste that
     /// fails does not make it leave and come back (macOS).
     pasting_until: Option<Instant>,
@@ -124,18 +129,19 @@ impl Popup {
         .detach();
         Popup {
             quitting: false,
-            look: (config.ui.popup, config.ui.persona),
+            look: config.ui.popup,
             config,
             handle,
             settings: Rc::default(),
             state: State::Idle,
-            card: Card::new(cx.svg_renderer()),
+            card: Card::new(),
             opacity: 0.0,
             last: Instant::now(),
             window: None,
             looked: Instant::now(),
             waiting: false,
             unpasted_until: None,
+            unheard_until: None,
             pasting_until: None,
             pointer: Some(Pointer::default()),
         }
@@ -145,10 +151,10 @@ impl Popup {
     #[cfg(target_os = "linux")]
     fn open(&mut self, cx: &mut Context<Self>) {
         let this = cx.entity();
-        self.look = (self.config.ui.popup, self.config.ui.persona);
+        self.look = self.config.ui.popup;
         self.pointer = Some(Pointer::default());
-        self.card.figure.warm(self.look.1);
-        let (width, height) = card::size(self.look.0);
+        self.card.figure.draw();
+        let (width, height) = card::size(self.look);
         let slot = Rc::new(Cell::new(None));
         self.window = Some(slot.clone());
         if !super::overlay() {
@@ -192,9 +198,9 @@ impl Popup {
     #[cfg(target_os = "macos")]
     fn open(&mut self, cx: &mut Context<Self>) {
         let this = cx.entity();
-        self.look = (self.config.ui.popup, self.config.ui.persona);
-        self.card.figure.warm(self.look.1);
-        let (width, height) = card::size(self.look.0);
+        self.look = self.config.ui.popup;
+        self.card.figure.draw();
+        let (width, height) = card::size(self.look);
         let active = super::pointer::active_display().map(|id| gpui::DisplayId::new(id.into()));
         let display = cx
             .displays()
@@ -279,6 +285,7 @@ impl Popup {
         yapping(self.state, super::overlay())
             || self.waiting
             || self.unpasted_until.is_some()
+            || self.unheard_until.is_some()
             || self.pasting_until.is_some()
     }
 
@@ -291,11 +298,12 @@ impl Popup {
         match paste {
             Paste::Waiting(app) => {
                 self.waiting = true;
-                self.card.notice(Some(waiting(&app)), false)
+                self.unpasted_until = None;
+                wait_for(&mut self.card, &app)
             }
             Paste::Landed => {
                 self.waiting = false;
-                self.card.notice(None, false)
+                self.card.notice(None)
             }
             Paste::Unpasted | Paste::Refused(_) => {
                 self.waiting = false;
@@ -304,12 +312,13 @@ impl Popup {
                     Paste::Refused(why) => why,
                     _ => unpasted(),
                 };
-                self.card.notice(Some(why.into()), true)
+                self.card.notice(None);
+                self.card.failure(Some(why.into()))
             }
         }
     }
 
-    /// Take what was said, move the fade and the meter on, redraw when something moves.
+    /// Take what was said, move the fade and the card on, redraw when something moves.
     fn tick(&mut self, wakes: Vec<Wake>, cx: &mut Context<Self>) -> Next {
         let now = Instant::now();
         let dt = card::frame_dt(&mut self.last, now);
@@ -329,13 +338,14 @@ impl Popup {
                         self.card.reset();
                         self.waiting = false;
                         self.unpasted_until = None;
+                        self.unheard_until = None;
                         dirty = true;
                     }
                     if s != State::Listening {
                         dirty |= self.card.settle();
                     }
                     if let Some(sent) = sent_to(&self.config, s) {
-                        dirty |= self.card.notice(Some(sent), false);
+                        dirty |= self.card.notice(Some(sent));
                     }
                     let ended = self.state == State::Finishing && s == State::Idle;
                     if cfg!(target_os = "macos") && ended {
@@ -361,28 +371,43 @@ impl Popup {
                     cx,
                 ),
                 Event::Paste(p) => dirty |= self.paste(p, now),
-                // No journal to read there, so the card says why no yap came of it.
-                #[cfg(target_os = "macos")]
-                Event::Error(ref e) => {
-                    if let Some(why) = crate::macos::microphone::problem(e) {
-                        // "Hear me" says it beside its own button.
-                        if settings::hearing(&self.settings, cx) {
-                            let why = Event::Error(why.into());
-                            settings::watched(&self.settings, &why, now, cx);
-                        } else {
-                            self.unpasted_until = Some(now + UNPASTED_SHOWN);
-                            dirty |= self.card.notice(Some(why.into()), true);
+                Event::Failed(ref say) => {
+                    // "Hear me" says it beside its own button.
+                    if settings::hearing(&self.settings, cx) {
+                        settings::watched(&self.settings, &event, now, cx);
+                    } else if !super::overlay() {
+                        #[cfg(target_os = "linux")]
+                        crate::notify::tell(say);
+                    } else {
+                        // Nothing of the yap before is under it when none began.
+                        if !self.shown() {
+                            self.card.reset();
                         }
+                        self.unpasted_until = Some(now + UNPASTED_SHOWN);
+                        dirty |= self.card.failure(Some(say.clone()));
                     }
                 }
-                #[cfg(target_os = "linux")]
-                Event::Error(_) => {}
-                Event::CaptureStarted => {}
+                Event::Unheard if !super::overlay() => {
+                    #[cfg(target_os = "linux")]
+                    crate::notify::tell(UNHEARD);
+                }
+                Event::Unheard => {
+                    self.unheard_until = Some(now + UNHEARD_SHOWN);
+                    dirty |= self.card.notice(Some(UNHEARD.into()));
+                }
+                Event::Error(_) | Event::CaptureStarted => {}
             }
         }
         if self.unpasted_until.is_some_and(|t| now >= t) {
             self.unpasted_until = None;
-            dirty |= self.card.notice(None, false);
+            dirty |= self.card.failure(None);
+        }
+        if self.unheard_until.is_some_and(|t| now >= t) {
+            self.unheard_until = None;
+            // The yap before may still wait for its window, and then says that here.
+            if !self.waiting {
+                dirty |= self.card.notice(None);
+            }
         }
         if self.pasting_until.is_some_and(|t| now >= t) {
             self.pasting_until = None;
@@ -411,17 +436,21 @@ impl Popup {
         } else if !self.shown() && self.opacity == 0.0 {
             self.close(cx);
         }
-        let full = self.shown() && self.look.0 == PopupStyle::Full;
+        let full = self.shown() && self.look == PopupStyle::Full;
         if full && now.duration_since(self.looked) >= LOOK_EVERY {
             self.looked = now;
             self.look_at_pointer(cx);
         }
         dirty |= self.card.tick(now, dt, full);
+        for picture in self.card.figure.stale() {
+            cx.drop_image(picture, None);
+        }
         if dirty || self.opacity != opacity_before {
             cx.notify();
         }
         if moves(self.opacity, self.shown(), self.window.is_some()) {
-            Next::After(FRAME)
+            let awake = self.card.moves(full);
+            Next::After(if awake { feel::FRAME } else { FRAME })
         } else {
             Next::Wake
         }
@@ -463,8 +492,7 @@ fn moves(opacity: f32, shown: bool, window_open: bool) -> bool {
 
 impl Render for Popup {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        self.card
-            .render(self.look.0, self.look.1, self.opacity, window)
+        self.card.render(self.look, self.opacity, window)
     }
 }
 
@@ -496,9 +524,55 @@ fn yapping(state: State, overlay: bool) -> bool {
     state == State::Listening || (overlay && state == State::Finishing)
 }
 
+/// The words wait for their window. That goes before a failure: here the person can do something.
+fn wait_for(card: &mut Card, app: &str) -> bool {
+    let failed = card.failure(None);
+    card.notice(Some(waiting(app))) || failed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_the_words_go_does_not_cover_why_the_microphone_stopped() {
+        let cfg = |engine: &str, tidy: bool| {
+            Config::from_toml(&format!(
+                "[engine]\nname = \"{engine}\"\n[tidy]\non = {tidy}\n\
+                 [endpoint]\nurl = \"http://box.lan:80/v1\"\nmodel = \"m\""
+            ))
+            .unwrap()
+        };
+        for cfg in [cfg("endpoint", false), cfg("whisper", true)] {
+            let mut card = Card::new();
+            // The order of a microphone that breaks: told, and only then is the yap read.
+            card.failure(Some("The microphone is silent".into()));
+            let sent = sent_to(&cfg, State::Finishing);
+            assert!(sent.is_some());
+            card.notice(sent);
+            assert_eq!(card.says(), Some("The microphone is silent"));
+        }
+    }
+
+    #[test]
+    fn nothing_heard_is_said_quietly_over_where_the_words_would_go_and_under_a_failure() {
+        let mut card = Card::new();
+        card.notice(Some("Voice goes to box.lan".into()));
+        card.notice(Some(UNHEARD.into()));
+        assert_eq!(card.says(), Some(UNHEARD));
+        assert!(!card.figure.shocked, "nothing has failed");
+        card.failure(Some("Can't open the microphone".into()));
+        card.notice(Some(UNHEARD.into()));
+        assert_eq!(card.says(), Some("Can't open the microphone"));
+    }
+
+    #[test]
+    fn words_that_wait_for_their_window_go_before_a_failure() {
+        let mut card = Card::new();
+        card.failure(Some("The microphone is silent".into()));
+        assert!(wait_for(&mut card, "firefox"));
+        assert_eq!(card.says(), Some("Waiting for firefox: go back to it"));
+    }
 
     #[test]
     fn an_ordinary_window_is_gone_before_the_words_are_typed() {

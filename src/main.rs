@@ -65,6 +65,10 @@ fn main() -> ExitCode {
             if arg.is_none() {
                 taptoyap::start_failed(&e);
             }
+            #[cfg(target_os = "linux")]
+            if arg.as_deref() == Some("run") {
+                taptoyap::start_failed(&e);
+            }
             ExitCode::FAILURE
         }
     }
@@ -116,6 +120,8 @@ fn run() -> Result<()> {
         let _ = quit.send(ui::Wake::Quit);
     })?;
     trigger::start(&cfg, &handle, &bus);
+    #[cfg(target_os = "macos")]
+    taptoyap::asleep::watch(&cfg, &bus);
     // Subscribed before the socket serves, so a reload through it cannot pass the UI by.
     let (tray_events, popup_events) = (bus.subscribe(), bus.subscribe());
     let server = handle.clone();
@@ -250,6 +256,14 @@ fn open() -> Result<()> {
                 .ok_or_else(|| Error::new(format!("systemctl --user start {UNIT} failed")))
         }
         _ => {
+            // Through its link the Mac app is no app to macOS, which finds neither its models nor its permissions.
+            let program = std::env::current_exe()?.canonicalize()?;
+            let app = program.ancestors().nth(3);
+            if let Some(app) = app.filter(|a| a.extension().is_some_and(|e| e == "app")) {
+                let status = Proc::new("/usr/bin/open").arg(app).status()?;
+                let failed = || Error::new(format!("macOS did not open {}", app.display()));
+                return status.success().then_some(()).ok_or_else(failed);
+            }
             Proc::new(std::env::current_exe()?)
                 .arg("run")
                 .stdin(Stdio::null())
@@ -265,7 +279,7 @@ fn open() -> Result<()> {
         match how {
             control::Opened::Settings => "asked the running instance for its settings",
             control::Opened::Service => "started the user service",
-            control::Opened::Run => "started taptoyap run",
+            control::Opened::Run => "started Tap to Yap",
         }
     );
     Ok(())

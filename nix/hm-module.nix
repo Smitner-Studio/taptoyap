@@ -30,7 +30,7 @@ in
       default = { };
       example = lib.literalExpression ''
         {
-          ui.persona = "linda";
+          ui.popup = "minimal";
           tidy.on = true;
           typing.terminals = [ "my.dropdown.terminal" ];
           endpoint = {
@@ -93,6 +93,7 @@ in
       Service = {
         ExecStart = "${taptoyap} run";
         Restart = "on-failure";
+        TimeoutStopSec = 150; # `TERM_GRACE` in src/control.rs
         Environment = [ "XDG_CONFIG_HOME=${config.xdg.configHome}" ];
       }
       // lib.optionalAttrs (!cfg.allowNetwork) {

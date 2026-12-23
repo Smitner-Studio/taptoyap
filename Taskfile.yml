@@ -72,6 +72,29 @@ tasks:
       - desktop-file-validate share/applications/taptoyap.desktop
       - task: size
 
+  check:
+    desc: "Linux: use the packaged app as a person does, on a headless desk of its own: a recording goes in, its words must come out in a real text field, and the times are printed; every address that the app and what it runs call must be on this machine (the short `taptoyap tap` and `reload` commands are not recorded); the last line is `check: ok ...` or `check: red: ...`, the logs and pictures stay in target/check; ENGINE is another of the app's speech engines - task check ENGINE=cohere"
+    platforms: [linux]
+    cmds:
+      - >-
+        set -o pipefail;
+        out=$(task --silent try-build | tail -n 1);
+        test -x "$out/bin/taptoyap";
+        nix develop .#check -c python3 nix/check/check.py "$out/bin/taptoyap" target/check {{.ENGINE}}
+
+  check-cohere:
+    desc: "Linux: `task check` with Cohere as the speech engine, for a runner that takes no variables - task check-cohere"
+    platforms: [linux]
+    cmds:
+      - task: check
+        vars: { ENGINE: cohere }
+
+  check-red:
+    desc: "Linux: break copies of the committed app on purpose, one way at a time, and fail unless the check goes red on each for that reason (builds the app once per break) - task check-red"
+    platforms: [linux]
+    cmds:
+      - nix develop .#check -c bash nix/check/red.sh
+
   size:
     desc: "Print the repo's size (Rust lines, direct and locked crates) so every merge sees its growth - task size"
     cmds:
@@ -87,18 +110,38 @@ tasks:
     platforms: [darwin]
     cmds:
       - task: app-build
-      # An ad hoc build is a new app to macOS, and what the last one was allowed only looks allowed.
-      - |
-        if codesign -dv "target/Tap to Yap.app" 2>&1 | grep -q '^Signature=adhoc'; then
-          tccutil reset All studio.smitner.taptoyap > /dev/null || true
-        fi
+      - task: app-forget
+        vars: { APP: "{{.TASKFILE_DIR}}/target/Tap to Yap.app" }
       - task: app-open
 
-  app-open:
-    desc: "macOS: open the Tap to Yap.app that is already built, replacing the one running, and say when it is ready; its messages go to target/taptoyap.log - task app-open"
+  app-install:
+    desc: "macOS: build Tap to Yap.app with its speech models inside, put it into your Applications folder, where it runs without this checkout, link taptoyap into ~/.local/bin (the line for your shell is printed if that is not on the PATH), and open it in place of the one running - task app-install [TO=/Applications]"
     platforms: [darwin]
+    vars:
+      TO: '{{.TO | default (printf "%s/Applications" .HOME)}}'
     cmds:
-      - bash share/macos/open.sh
+      - bash share/macos/install.sh {{.TO | shellQuote}}
+      - task: app-forget
+        vars: { APP: "{{.TO}}/Tap to Yap.app" }
+      - mkdir -p ~/Library/Logs
+      - bash share/macos/open.sh {{printf "%s/Tap to Yap.app" .TO | shellQuote}} ~/Library/Logs/taptoyap.log
+
+  # An ad hoc build is a new app to macOS, and what the last one was allowed only looks allowed.
+  app-forget:
+    internal: true
+    cmds:
+      - |
+        if codesign -dv {{.APP | shellQuote}} 2>&1 | grep -q '^Signature=adhoc'; then
+          tccutil reset All studio.smitner.taptoyap > /dev/null || true
+        fi
+
+  app-open:
+    desc: "macOS: open the Tap to Yap.app that is already built, in place of the one that runs, wherever that one lies, and say when it is ready; its messages go to target/taptoyap.log - task app-open [FROM=/path/of/another/checkout]"
+    platforms: [darwin]
+    vars:
+      FROM: '{{.FROM | default .TASKFILE_DIR}}'
+    cmds:
+      - bash share/macos/open.sh {{printf "%s/target/Tap to Yap.app" .FROM | shellQuote}} {{printf "%s/target/taptoyap.log" .FROM | shellQuote}}
 
   app-build:
     desc: "macOS: build and sign target/Tap to Yap.app without opening it, the build half of task app - task app-build"

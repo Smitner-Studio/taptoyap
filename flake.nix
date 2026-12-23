@@ -190,7 +190,7 @@
         let
           ui = uiNative pkgs;
           inherit (pkgs.stdenv.hostPlatform) isLinux;
-          inherit (pkgs.lib) optionals;
+          inherit (pkgs.lib) optionalAttrs optionals;
         in
         {
           default = pkgs.mkShell {
@@ -219,10 +219,43 @@
                 d = advisory-db.lastModifiedDate;
               in
               "${builtins.substring 0 4 d}-${builtins.substring 4 2 d}-${builtins.substring 6 2 d}";
-            # `cargo run` here finds the default engine's model (Whisper) only, and the libraries
-            # GPUI opens at run time; `task try` runs the packaged build, which carries both.
+            # `cargo run` here finds every model but Parakeet's, and the libraries GPUI opens at run
+            # time; `task try` runs the packaged build, which carries them all.
             TAPTOYAP_MODEL_DIR = (import ./nix/models.nix { inherit pkgs; }).devDir;
             LD_LIBRARY_PATH = if isLinux then pkgs.lib.makeLibraryPath ui.runtime else null;
+          };
+        }
+        // optionalAttrs isLinux {
+          # What `task check` uses the app with (nix/check/check.py): a desk without a screen, a text
+          # field, OCR for the pop-up, a software Vulkan driver and a recording. A shell of its own,
+          # so the other tasks do not fetch it.
+          check = pkgs.mkShellNoCC {
+            packages = [
+              pkgs.grim
+              pkgs.python3
+              pkgs.strace
+              pkgs.sway-unwrapped
+              (pkgs.tesseract4.override { enableLanguages = [ "eng" ]; })
+              pkgs.vulkan-tools
+              pkgs.wl-clipboard
+              pkgs.wtype
+              (pkgs.runCommandCC "check-field"
+                {
+                  nativeBuildInputs = [ pkgs.pkg-config ];
+                  buildInputs = [ pkgs.gtk4 ];
+                }
+                ''
+                  mkdir -p $out/bin
+                  $CC -Wall -o $out/bin/check-field ${./nix/check/field.c} $(pkg-config --cflags --libs gtk4)
+                ''
+              )
+            ];
+            CHECK_CLIP = pkgs.fetchurl {
+              url = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/2eeeba56e9edd762b4b38467bab96c2517163158/samples/jfk.wav";
+              sha256 = "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e";
+            };
+            CHECK_FONTS = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+            CHECK_VULKAN = "${pkgs.mesa}/share/vulkan/icd.d";
           };
         }
       );

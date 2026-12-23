@@ -1,4 +1,4 @@
-//! The tray: one icon that is struck through while Off, red while yapping, plain while idle. A left click
+//! The tray: one icon, struck through while Off, its mouth open while yapping. A left click
 //! switches On/Off (so a tap of the earbud can play music again); the right-click menu starts or
 //! stops a yap, opens the settings window and quits.
 
@@ -126,7 +126,7 @@ fn icon(state: State) -> ksni::Icon {
     const N: usize = 32;
     let (mark, [r, g, b], dim) = match state {
         State::Off => (Mark::Off, [0x90; 3], 0.6),
-        State::Listening => (Mark::Yapping(2), [0xe5, 0x48, 0x4d], 1.0),
+        State::Listening => (Mark::Yapping(2), [0xee; 3], 1.0),
         _ => (Mark::Idle, [0xee; 3], 1.0),
     };
     // Clear pixels carry no colour: a host that reads the pixmap as premultiplied (swaybar does)

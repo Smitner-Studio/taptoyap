@@ -40,12 +40,14 @@ impl Engine for ServerEngine {
         let mut endpoint = self.endpoint.clone();
         endpoint.timeout_secs += (audio.len() / SAMPLE_RATE as usize) as u32;
         let content_type = format!("multipart/form-data; boundary={BOUNDARY}");
+        let plain = |e: Error| e.say("The speech server did not read it");
         let v = endpoint::post(&endpoint, "audio/transcriptions", &content_type, |model| {
             form(model, self.prompt.as_deref(), audio)
-        })?;
+        })
+        .map_err(plain)?;
         let text = v["text"]
             .as_str()
-            .ok_or_else(|| Error::new("the answer is not a transcription"))?;
+            .ok_or_else(|| plain(Error::new("the answer is not a transcription")))?;
         Ok(words::one_line(text))
     }
 }

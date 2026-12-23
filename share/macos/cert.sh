@@ -15,7 +15,7 @@ cat << 'SAY'
 macOS will ask you two things:
 
   1. Now: your password, to trust the new certificate for signing code. Nothing else is trusted.
-  2. At each `task app`: "codesign wants to sign using key ..." Type your password and pick Allow.
+  2. At each build: "codesign wants to sign using key ..." Type your password and pick Allow.
      Always Allow ends the asking, but then any program you run could sign itself as Tap to Yap
      and use what you allowed it.
 
@@ -55,4 +55,4 @@ fi
   { echo "mac-cert: macOS does not list the certificate as valid for signing" >&2; exit 1; }
 # What an ad hoc build was allowed does not carry over, but would still show as allowed.
 /usr/bin/tccutil reset All studio.smitner.taptoyap > /dev/null 2>&1 || true
-echo "mac-cert: ok, now run: task app"
+echo "mac-cert: ok, now run: task app-install"

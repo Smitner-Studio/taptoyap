@@ -1,10 +1,10 @@
-//! The pop-up card's line of words: what is on it, how each word is drawn and which of them fit.
+//! The pop-up card's line of words: what is on it and how each word is drawn (`slide.rs`: where).
 //! Three treatments, and no more: the newest words are dimmer and settle to full when the next
 //! arrive; a word said loudly is bold; a word the model was unsure of has a dotted underline. No
 //! colour, no size. Nothing here draws (`card.rs` does), so the rules are tested without a window.
 //!
 //! A word's look is fixed when it lands, and every word is given room for its bold form, so
-//! nothing ever changes the width of the line or moves a word on it.
+//! no change of its look moves a word.
 
 use crate::transcribe::{Look, Word, looks};
 
@@ -76,8 +76,8 @@ impl Line {
         all.map(|w| w.text.clone()).collect()
     }
 
-    /// The newest `TAIL` words, and whether there were more before them.
-    pub fn pieces(&self) -> (Vec<Piece>, bool) {
+    /// The newest `TAIL` words, and how many there were before them.
+    pub fn pieces(&self) -> (Vec<Piece>, usize) {
         let all = self.heard.iter().zip(&self.landed);
         let all = all.chain(self.guess.iter().zip(&self.guessed));
         let from = (self.heard.len() + self.guess.len()).saturating_sub(TAIL);
@@ -90,7 +90,7 @@ impl Line {
                 newest: i >= self.fresh_from,
             })
             .collect();
-        (pieces, from > 0)
+        (pieces, from)
     }
 
     /// The words as plain text.
@@ -107,22 +107,6 @@ fn same_words(a: &[Word], b: &[Word]) -> bool {
 /// The room a word takes: wide enough for its bold form, so a word turning bold moves nothing.
 pub fn slot(regular: f32, bold: f32) -> f32 {
     regular.max(bold)
-}
-
-/// Where a line `room` pixels wide starts, of words that take `widths`: the first of them with
-/// all that follows fits, behind an ellipsis of `ellipsis` pixels if any word is cut off (or if
-/// `hidden_before`, words fell off the front already). Always at least the last word.
-pub fn fit_from(widths: &[f32], ellipsis: f32, room: f32, hidden_before: bool) -> (usize, bool) {
-    for start in 0..widths.len() {
-        let elided = hidden_before || start > 0;
-        let words = widths[start..].iter().sum::<f32>();
-        let gaps = SPACE * (widths.len() - start - 1) as f32;
-        let dots = if elided { ellipsis + SPACE } else { 0.0 };
-        if words + gaps + dots <= room {
-            return (start, elided);
-        }
-    }
-    (widths.len().saturating_sub(1), true)
 }
 
 #[cfg(test)]
@@ -243,8 +227,8 @@ mod tests {
         let mut line = Line::default();
         let long: String = (0..40).map(|i| format!("w{i} ")).collect();
         line.take(&plain(&long), &[]);
-        let (pieces, hidden) = line.pieces();
-        assert_eq!((pieces.len(), hidden), (TAIL, true));
+        let (pieces, before) = line.pieces();
+        assert_eq!((pieces.len(), before), (TAIL, 40 - TAIL));
         assert_eq!(pieces.last().unwrap().text, "w39");
     }
 
@@ -253,20 +237,5 @@ mod tests {
         // Bold is wider than regular, and the slot is the wider: the same either way.
         assert_eq!(slot(30.0, 33.0), 33.0);
         assert_eq!(slot(34.0, 33.0), 34.0);
-    }
-
-    #[test]
-    fn the_line_starts_at_the_first_word_from_which_all_the_rest_fits_behind_an_ellipsis() {
-        let widths = [30.0, 30.0, 30.0, 30.0];
-        // Three gaps of SPACE: 4 * 30 + 12 = 132.
-        assert_eq!(fit_from(&widths, 8.0, 132.0, false), (0, false));
-        // One word short: the first goes, an ellipsis stands in: 8 + 4 + 3 * 30 + 8 = 110.
-        assert_eq!(fit_from(&widths, 8.0, 131.0, false), (1, true));
-        assert_eq!(fit_from(&widths, 8.0, 110.0, false), (1, true));
-        assert_eq!(fit_from(&widths, 8.0, 109.0, false), (2, true));
-        // Words already off the front always need the ellipsis.
-        assert_eq!(fit_from(&widths, 8.0, 132.0, true), (1, true));
-        // Never fewer than the last word.
-        assert_eq!(fit_from(&widths, 8.0, 5.0, false), (3, true));
     }
 }

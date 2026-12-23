@@ -42,6 +42,15 @@ Inside `nix develop`: `task lint` and `task test`, each with its exit code seen.
 compiles GPUI or transcribe.cpp needs several GB of memory; run one at a time. Every change adds a
 line in `CHANGELOG.md` under Unreleased.
 
+On Linux `task check` uses the packaged app as a person does, with no screen, microphone or graphics
+chip needed (`nix/check/check.py` says how): run it when a change touches the way from captured audio
+to the text field. It does not check the microphone (`TAPTOYAP_WAV` goes past `pw-cat`), the earbud,
+terminals, desktops other than Sway, or, without a graphics chip, speed. `ENGINE=cohere` walks it with
+another speech engine than the default. It also records every address the app and what it runs call, with
+the config as it comes, and is red on any that is not on this machine. A change to that check is
+shown to work by `task check-red`. On a Mac nothing like it runs unseen: `taptoyap run` there puts its
+pop-up and menu bar item on the screen in use.
+
 This repository is public. Nothing in it names a person, a home directory, a host, a ticket or a
 private tool. The README is the user's whole manual: it says each thing once, and every command in
 it runs as written. Its "Tell your agent" block is copied on the website; change both together.
@@ -76,8 +85,12 @@ state, `off`, `idle`, `listening` or `finishing`. Everything reaches it as one m
 channel, so states cannot interleave. Its seams are `Handle` (`send` takes any `Command`, `toggle` and
 `status` are the shorthands; `post` is fire-and-forget and the only call a UI thread makes; `hear` opens the
 microphone for the settings window to watch, with no state change, click or text) and the `Bus`,
-which publishes `Event`s (state, capture started, level, elapsed, talking, words, error, config) to
-subscribers, the first being the current state and nothing else replayed. `control.rs` is the line
+which publishes `Event`s (state, capture started, level, elapsed, talking, words, error, failed, config) to
+subscribers, the first being the current state and nothing else replayed. Whatever keeps a yap from
+starting, stops it or leaves words unread is one `Event::Failed`, which the pop-up shows, and on GNOME, where it would take the keyboard, a notification; its
+sentence comes with the error (`Error::say`, at the place that knows the cause), and an `Event::Error` before it
+has the exact text for the log. Before there is a pop-up, a start that fails tells the same sentence in a
+notification on Linux (`notify.rs`) and in a window on a Mac (`macos/notice.rs`). `control.rs` is the line
 protocol over the Unix socket. Tested by `tests/loop.rs` (toggle and status over a real socket,
 auto-end on quiet, off and on, reload, the text reaching the sink once, talking announced for
 speech and not for the room, listening for the settings window showing the preview but typing and clicking
@@ -88,27 +101,20 @@ the bus and the protocol parser.
 fields are an error. `Config::load` reads it, `Config::save` validates and writes it. Tested by
 its parse, default, refusal and round-trip tests.
 
-**`persona.rs`** is the table of the figures the Full pop-up can show: one row each, with the name
-the config takes (an unknown name is refused, listing the known ones), the label the settings picker
-shows and the baked frames in `src/ui/popup/`. The config, the pop-up and the picker all read it,
-so a new figure is its frames from the site's bake and one row. A figure is decoded the first time
-it is wanted and kept (`full.rs`), so one nobody picks costs nothing and the pop-up and the settings
-stage share one copy.
-
 **`capture/`** owns where audio comes from. Its seam is `Capture::start`, which gives a guard
 and pushes 16 kHz mono chunks through the core's `AudioTx` until the guard is dropped. The
 microphone (`pipewire.rs`, which runs `pw-cat`; on macOS `macos/microphone.rs`), a recorded clip (`TAPTOYAP_WAV`) and a stub all fit it. Tested by the clip
 reader's unit test; the stub drives the loop test.
 
 **`phrase.rs`** is the one judge of speech and quiet, with no model and no I/O. Its seam is
-`Phrases` (`push`, `sealed`, `open`, `quiet`, `chunk_talking`, `speech`), fed by the core over every chunk, one
+`Phrases` (`push`, `sealed`, `open`, `paused`, `quiet`, `chunk_talking`, `speech`), fed by the core over every chunk, one
 per yap. It decides what is a phrase, what is words, and how long the yap has been quiet. Tested
 by its own unit tests on synthetic audio.
 
 **`transcribe/`** owns speech to words. Its seam is `Engine::read(audio) -> text`, which knows
 nothing of yaps but whether to be read whole (`whole_yap`: a server is asked once, at the end); `Transcriber` (`worker.rs`) is the worker thread that owns the one engine and
-does the yap's reading: previews while it runs, the final reading at the end. A preview is read with `Engine::hear`, which also gives each word's confidence and place in the audio where the model times its words (`said.rs`; the worker then measures each word's loudness over its place, or, for a model that times none, gives a refresh's new words the loudness of the audio that came in since the last refresh), and the pop-up's line of words (`ui/line.rs`) draws them: the newest words dimmer, a loud word bold, a word the model was unsure of underlined, every word in a slot as wide as its bold form so nothing moves; the typed text is the plain `read`. Engines are
-transcribe.cpp Parakeet and Whisper (`local.rs`), a server that reads the whole yap in one request
+does the yap's reading: previews while it runs, the final reading at the end. A preview is read with `Engine::hear`, which also gives each word's confidence and place in the audio where the model times its words (`said.rs`; the worker then measures each word's loudness over its place, or, for a model that times none, gives a refresh's new words the loudness of the audio that came in since the last refresh), and the pop-up's line of words (`ui/line.rs`) draws them: the newest words dimmer, a loud word bold, a word the model was unsure of underlined, every word in a slot as wide as its bold form so no change of its look moves it; the typed text is the plain `read`. Engines are
+transcribe.cpp Whisper, Cohere and Parakeet (`local.rs`), a server that reads the whole yap in one request
 at the end and previews nothing (`server.rs`, over the `endpoint/` client), and a stub. Tested by
 the worker's unit tests against the stub, the server engine's against a one-shot stub server.
 
@@ -141,12 +147,15 @@ filter, the tap rule and the reader.
 **`ui/`** owns everything shown or heard: the pop-up (`popup.rs` is its window and its fade; the card it
 draws, `card.rs`, is the one drawing of the pop-up, which the settings panel's stage calls as well; two
 styles: the minimal capsule,
-and the Full card whose figure, `full.rs`, stands by in the dark and lights up while words arrive or the phrase judge hears the speaker
-talking (`Event::Talking`, which an engine with no preview words still gets), and turns its head
-toward the pointer (up to 30 degrees to each side and 15 up or down), asked of Hyprland's own socket
-every frame by `pointer.rs` off the UI thread (no Hyprland or any error: it faces front), the head
-carried by a critically damped spring through a grid of baked poses with a mouth sprite on each; its
-art is baked images in `src/ui/popup/` (see `persona.rs`, `popup/README.md`)), the tray
+and the Full card with its lemon: `lemon.rs` computes the picture (one pure function: no 3D engine, no
+picture files), `full.rs` keeps the picture, and `feel.rs` is how it and the bars move, every number of it in
+one block. The feel takes the loudness of each 20 ms (`Event::Level`) and not the phrase judge's word, which
+comes too late for a mouth; it keeps its own floor of the room and its own idea of how loud this person is, from
+one yap to the next. So a steady noise moves nothing (a very loud room does for a moment at the start), and a short one does. The
+lemon sleeps in the dark, wakes with a sound, opens its eyes when the speaker pauses, and turns its
+head toward the pointer on a critically damped spring. The line of words is one calm stream (`slide.rs`): the newest word is fully in sight in the frame that brings it, in a part of the room that stays free, and the line flows at the speed of the speech, whose changes are gentle; at the yap's end all stand still. The pointer is asked of Hyprland's own socket every
+frame by `pointer.rs` off the UI thread (no Hyprland or any error: it faces front). A face that has not
+changed is not drawn again, and a replaced picture is given back to GPUI, which else keeps 64 MB of them)), the tray
 (`tray.rs`), the settings panel (`settings.rs`, the one writer of the config file: a layer-shell panel in the
 screen's bottom right corner above the bar (an ordinary window where the compositor has no layer-shell, GNOME: `wl.rs` reads the registry once, `ui::kind` picks), which the tray's Settings item opens and closes, and which closes when
 the keyboard leaves it; its model box asks the tidy-up server's `/models` off the UI thread; at its top the stage
@@ -154,9 +163,10 @@ draws the pop-up and "Hear me", which, clicked on, has the core open the microph
 until a second click, the yap's quiet, a real yap or the window ends it) and the three
 quiet clicks (`sounds.rs`). It touches the core through the event stream and `Handle::post`. Tested by the
 settings window's unit tests (a valid change lands and reloads, an invalid one leaves the file
-alone), the figure's (every frame decodes, the light holds and fades, the mouth moves only on
-words, talking alone lights it, the head turns past a dead zone and eases through each angle), the
-card's (the wave keeps each step's loudest level, words land and a new yap clears them) and
+alone), the feel's (it moves as `feel.json` says for a loud, a normal and a quiet voice), the slide's (it flows as `stream.json` says, the newest word is in the room in every frame, words never overlap, at rest nothing moves), the lemon's (the mouth
+opens for every voice the judge hears and for no steady noise, at rest it asks
+for no picture, the head turns past a dead zone and never overshoots), the
+card's (the bars wake with a sound and rest, words land and a new yap clears them) and
 the pointer reader's (an offset from the focused monitor's centre) and the clicks' (the cue each event sounds, a reload
 switches them, a click is a short quiet file).
 
@@ -168,13 +178,13 @@ behind `cfg(target_os = "linux")` at the seams above, their crates in Cargo's Li
 
 | Seam | On macOS |
 |---|---|
-| Trigger | `trigger.rs`: double-tap Command; `clash.rs`: what else answers it; `earbud.rs`: the earbud tap |
+| Trigger | `trigger.rs`: double-tap Command; `clash.rs`: what else answers it; `earbud.rs`: the earbud tap; `asleep.rs`: when that tap can start nothing |
 | Capture | `microphone.rs`: an input Audio Queue, which converts to 16 kHz mono f32 itself, opened on its own thread so the pop-up does not wait for an earbud; `audio.source` holds a device's UID |
 | Desk | `desk.rs`: the frontmost app, the pasteboard (for this Mac only; a paste is marked concealed for clipboard histories, a rescue is not), a synthesized Command+V; `typing.paste_key` and `typing.terminals` do nothing |
 | Pop-up | `ui/popup.rs`: a non-activating panel, click-through, bottom centre of the active display above the Dock |
 | Tray | `menu_bar.rs`: a menu with the tray's actions, under the lemon of `ui/mark.rs`, whose mouth follows the voice; `ui.tray` shows and hides it |
 | Pointer | `pointer.rs` |
-| Messages | `notice.rs`: a window of macOS's own, for who opened the app from Finder: a start that failed, what else answers the double tap, and once how to use it (`welcomed`, beside the config) |
+| Messages | `notice.rs`: a window of macOS's own, for who opened the app from Finder: a start that failed, what else answers the double tap, and once how to use it, with the offer to turn the earbud tap on (`welcomed`, beside the config) |
 
 **What macOS is asked for.** Two things: the microphone, and to be trusted for accessibility (its name in
 System Settings differs between versions). The trust covers the paste and the double-tap. macOS gives
@@ -182,8 +192,8 @@ what a bare binary asks for to the terminal that started it, so only the app bun
 anything, presses a key or watches a modifier (`macos::bundled`): `cargo test`, `task settings` and
 `taptoyap run` from a terminal do none of it, and there the words go to the clipboard with an error.
 The questions come at the start, one after the other, never in the middle of a yap; while an answer is
-missing the menu bar's lemon shows an exclamation mark and the menu opens the right list. An error that kept a yap
-from being heard shows on the pop-up (`microphone::problem`). A grant belongs to the code signature: ad hoc, every build is a new app.
+missing the menu bar's lemon shows an exclamation mark and the menu opens the right list. Without the microphone a yap
+says so on the pop-up, as every failed one does. A grant belongs to the code signature: ad hoc, every build is a new app.
 
 **The double-tap** is an AppKit event monitor whose mask holds modifier changes and nothing else. It
 turns them into `TapDown`, `TapUp` and, when anything else takes part, `TapCancel`, and the core
@@ -204,14 +214,28 @@ file, so the same one is not shown twice. A value it does not know is taken as n
 **The earbud tap.** macOS lets no app see the earbud; it hands the tap, like the keyboard's play key and
 a headset's button, to the one app that is "now playing", as an `MPRemoteCommandEvent`, which holds the
 command and the time and no source. So `trigger.bluetooth_tap` is off by default there. While it is on,
-the app is not Off and the default output is a Bluetooth device where nothing plays (looked for every
-2 s), Tap to Yap claims to be that app and takes play, pause and toggle, from the play key too; otherwise
-it holds nothing. A yap counts as playing and the wait as paused, so a bare pause never starts a yap. An
-app that plays afterwards has the role, and it is not claimed back while the earbud stays. A player that wants to leave its tap to a yap can ask
+the app is not Off and the default output is a Bluetooth device, a tap always yaps: Tap to Yap claims to be
+that app and takes play, pause and toggle, from the play key too; otherwise it holds nothing. A yap counts as
+playing and the wait as paused, but an earbud's tap arrives as play in both, so play starts a yap and ends
+one; a bare pause only ends one. Within a second of a yap's end a tap starts none (`earbud::counts`). Any app can take the role in passing and keeps it when it stops, one that makes no sound
+too, and no public call says who has it, so Tap to Yap takes it back every second (`earbud::again`), whatever plays. Who
+has it, and where each tap went, is in the system log:
+`/usr/bin/log show --last 10m --predicate 'process == "mediaremoted" AND eventMessage CONTAINS "sendRemoteControlCommand"'`.
+A player that wants to leave its tap to a yap can ask
 `status`, which says `earbud=on` while the trigger is on, and pass the tap on with `toggle`; Tap to Yap
 knows no player.
 
-**The tap that ends a yap** comes another way. While an app records, macOS makes an earbud's tap a mute
+**When that tap can start nothing** `asleep.rs` says so in the menu bar: a dimmer lemon with lowered lids, and
+in the menu why, and that two taps on Command still start a yap, if they do. Two reasons: another app records
+from the earbud, which is then in a call and has its tap as the call's mute (nothing the app does brings it
+back), or a Bluetooth device that can play is connected and the sound goes elsewhere. With none connected the
+icon stays awake: a lemon asleep all day would look like an app that is off. It asks CoreAudio once a second
+which processes record and from which device, which needs no permission and opens nothing, and only while the
+trigger and `ui.tray` are on, the app is not Off and no yap runs. A helper is named as its app; macOS's own
+listeners do not count; a page in Safari and a FaceTime call record through parts of macOS that do not say for
+whom, so they are "Another app". Off, a yap and a missing permission go before it on the icon.
+
+**With the earbud's own microphone open** the tap that ends a yap comes another way. While an app records with it, macOS makes an earbud's tap a mute
 gesture (`AVAudioApplication`, macOS 14 and later; looked up by name, so macOS 13 goes without), and
 refuses it with a banner in an app that did not opt in. That takes two things: observing
 `AVAudioApplicationInputMuteStateChangeNotification`, begun after the shared `AVAudioApplication` exists
@@ -242,9 +266,11 @@ keyboard back to the app before it. AppKit ends the process when the UI quits, s
 (`main.rs`). With no `XDG_RUNTIME_DIR`, the socket, the lock and the clicks are in the system's
 per-user temporary directory. Clicks play through `afplay`.
 
-**Building.** `task app` builds `target/Tap to Yap.app`, signs it and opens it (`share/macos/bundle.sh`,
+**Building.** `task app-install` is the way for a person: the app goes into `~/Applications` with its models
+inside (`Contents/Resources/models`, which go before the environment: `macos::models`), so it runs without the
+checkout, and `taptoyap` is linked into `~/.local/bin` (`share/macos/install.sh`). For work on the code, `task app` builds `target/Tap to Yap.app`, signs it and opens it (`share/macos/bundle.sh`,
 which enters `nix develop` itself); `task app-build` stops before opening and `task app-open` opens what is built. No Xcode is needed: GPUI's
-shaders (`runtime_shaders`) and transcribe.cpp's are compiled at run time, Whisper on Metal. The bundle
+shaders (`runtime_shaders`) and transcribe.cpp's are compiled at run time, Whisper on Metal. That bundle
 finds its model through `LSEnvironment`, a link in `target/` that keeps it in the Nix store.
 `task mac-cert`, once, makes the self-signed certificate the build signs with.
 
@@ -261,6 +287,9 @@ server, which the pop-up then says.
 
 ### Config: `$XDG_CONFIG_HOME/taptoyap/config.toml`
 
+Cohere, picked in the settings, is written as a comment in the first line, which `load` reads: 0.2.0
+refuses unknown names and keys and would not start. A name or model that the file sets goes first.
+
 The settings window owns this file. Home Manager's `programs.taptoyap.settings` only seeds it, once,
 when it is absent (an activation step, no store link), so the app and a hand edit can always write
 it. The service's network limit (no TCP socket, `AF_UNIX` only) is the module's `allowNetwork`
@@ -268,8 +297,8 @@ option, not something read from the file.
 
 Read at start and on `taptoyap reload`; absent means defaults; unknown fields are an error. The API
 key is never in it: `[endpoint]` names `key_file` (a path, read on every call). Sections: `engine`
-(parakeet|whisper|endpoint|stub; `model`, and `model_sha256` for a file that is no pinned model), `audio` (`quiet_end` seconds or `"off"`, default 3), `typing`,
-`sounds`, `trigger`, `ui` (`popup` full|minimal; `persona`, a name from `persona.rs`, used by full), `tidy` (`on`,
+(whisper|cohere|parakeet|endpoint|stub; `model`, and `model_sha256` for a file that is no pinned model), `audio` (`quiet_end` seconds or `"off"`, default 3), `typing`,
+`sounds`, `trigger`, `ui` (`popup` full|minimal; `persona`, read for older files and unused), `tidy` (`on`,
 `prompt`), `endpoint` (`url`, `model`, `key_file`, `timeout_secs`). `trigger` has `bluetooth_tap` and `super_double_tap`.
 
 **Reload.** The settings window (`ui/settings.rs`) is the one writer of the file: `Config::save`
@@ -288,7 +317,7 @@ consumer takes its keys from it, so no key needs a restart:
 | `sounds.clicks` | `sounds` thread | at once |
 | `trigger.bluetooth_tap` | earbud reader | off: once no yap is listening or finishing, earbuds are closed (which releases the grab), so the tap that ends a yap still reaches the app; on: picked up at the next scan (within 1 s) |
 | `ui.tray` | tray thread | icon shown or removed at once |
-| `ui.popup`, `ui.persona` | pop-up | from the next yap: the window opens per yap and keeps its style and size until it closes |
+| `ui.popup` | pop-up | from the next yap: the window opens per yap and keeps its style and size until it closes |
 | `trigger.super_double_tap` | core (`tap down\|up`) | at once: the binds are always installed, and the core ignores their verbs while it is off |
 
 Off is not persisted: the app starts on.
@@ -301,7 +330,9 @@ short-lived runs, compositor binds and scripts. `toggle` while off is ignored (`
 `settings` makes the core publish `Event::Settings`, which the pop-up answers by showing the settings panel (one already open stays open); the tray's Settings item posts `settings toggle`, which also closes an open panel. `taptoyap open` is the launcher's verb (`share/applications/taptoyap.desktop`): it sends `settings` to a running instance, else starts the `taptoyap.service` user service when that unit exists, else `taptoyap run` detached.
 `tap down` and `tap up` (binds on Super's press and release) hold the double-tap rule in the core
 (`src/tap.rs`): a tap is an up at most 300 ms after its down; one tap ends a listening
-yap, two within 400 ms (release to release) start one. The client stamps each event with its
+yap, two within 400 ms (release to release) start one. What comes in the first 300 ms of a yap, from any trigger, still belongs to the gesture
+that began it and does not end it (`core::GESTURE`, from the time of the one tap to the time of the other, however late the core comes to them); `off` and a quit do. The log then has one line, `did not end the yap`, with the trigger and the ms, and the pop-up stays. An earbud's tap that ends a yap less than a second old is logged too, with the ms and whether there were words. Nor does an earbud's tap begin a yap within the same 0.3 s after the tap that ended one: macOS can tell one tap several times. One thing ends even the youngest yap, the mute of an earbud whose own
+microphone records (`AudioTx::end`): macOS holds the app muted after it, and whether that can be taken back in the middle of a recording is not known, so the yap could go on deaf. The client stamps each event with its
 own process start time (ms since boot, `/proc/self/stat` field 22), which is when the compositor
 forked it, because a burst's processes reach the socket in any order: an up pairs with
 the newest down at or before its stamp, one that has no down yet waits for it, and stamps older
@@ -316,7 +347,7 @@ and the earbud reader releases the earbud (so the tap plays music) while it hold
 off during a yap ends that yap first. The loop starts `idle`.
 
 `run` holds an `flock` on `$XDG_RUNTIME_DIR/taptoyap.lock` for its life before it touches the
-socket; the newest instance wins, so a holder in another process gets TERM (KILL after `QUIT_WAIT` plus 5 s, so a hand-over that is allowed to finish is not cut) and is
+socket; the newest instance wins, so a holder in another process gets TERM (KILL after `control::TERM_GRACE`, 150 s: a read that hangs is given up first, `control::BUSY`, and a hand-over that is allowed to finish is not cut) and is
 replaced. It exits non-zero if the core thread ends or the typing thread panics. `listen` ends on quiet or SIGINT/SIGTERM/SIGHUP (it
 never reads stdin), always through the transcriber's `finish`, so what was said is still read and printed.
 
@@ -359,32 +390,50 @@ more under a running mean of the yap's own word levels, kept across phrases and 
 50 word frames, so breath, clicks and a television 20 dB or more under the voice do not hold it open
 and the short words between longer ones do not end it. Sound within 20 dB of the voice holds it
 open until a tap, and is read. The core ends the yap once the quiet reaches
-`audio.quiet_end`. The listening click, which sounds just after the
+`audio.quiet_end`; before the first words (`Phrases::spoke`: what the judge takes for speech, so no click and
+no breath) it waits 10 s, or that setting if it is longer. The listening click, which sounds just after the
 first sound, is passed in as `deaf`: kept, never speech.
 
-**One reader.** Parakeet (CPU) and Whisper (Vulkan, CPU if the GPU will not load) run through
+Every yap that ends without words, whatever ended it but `off`, is `Event::Unheard`: the pop-up says so for two seconds, in no
+red and with no sound, unless a failure was told. One that ends before any sound came from the microphone is a failure (`Event::Failed`) and says that.
+
+**One reader.** Parakeet (CPU), Whisper and Cohere (Vulkan, CPU if the GPU will not load; Cohere is told that
+it hears English, gets the yap's whole sound at the end if the judge heard speech in it (`Engine::whole_sound`),
+and if that reads as nonsense, `nonsense.rs`, the judge's phrases, as Whisper does) run through
 transcribe.cpp as an `Engine`: audio in, words out. Neither model streams, so the `Transcriber`
 (`transcribe/worker.rs`) does the yap's work on one worker thread that owns the engine. A phrase
-sealed while the yap runs is read once for the pop-up; the open piece is read about every 0.8 s, from 1.2 s on, as
-a guess, and a guess that has not started when a newer one arrives is dropped, so the preview never
-queues behind itself. Neither is typed. At the end the final reading takes the worker ahead of any
+sealed while the yap runs is read once for the pop-up; the open piece is read as a
+guess after every 0.3 s of new speech, from 0.6 s on, and once more when the words pause. A guess that has not started when a
+newer one arrives is dropped, so the preview never queues behind itself, and a phrase sealed with the sound its last guess had is
+not read again. A guess that runs cannot be stopped: the last one starts about 0.1 s after the last word, and a tap that comes while it reads waits for its end. So an engine whose
+last read took over 0.3 s rests as long as that read took before the next guess (`Worker::rest`), and its last words do not wait for a second guess. Finished phrases never wait for
+this; where a read takes as long as a phrase they fill the engine alone, and the line moves by them. What stands on the line stays (`steady.rs`): a guess's last word,
+often half heard, waits for a second guess that has it too or for a pause, a guess changes only the newest two words, and a correction further left
+waits for the finished phrase. Neither is typed. At the end the final reading takes the worker ahead of any
 preview: the yap's speech is read once, in windows of at most 30 s cut between phrases, with the
 first 60 words as Whisper's prompt, and that is the text that is typed. Only phrases that hold
 speech are read, so the quiet before the first word and the quiet that ended the yap never are
 (Whisper writes words such as "Thank you." for quiet it is made to read). The pop-up's phrases have a judge of their own
-(`Phrases::shown`), stricter than the one whose phrases are typed: 12 dB over the room for voiced frames too, 260 ms, and no
-more than 8 dB under the yap's loudest words, or a song in the room would stand there as words until the yap ends. A window that cannot be
-read, or a worker that has died, gives the whole preview's words instead (the last guess for a
+(`Phrases::shown`), stricter than the one whose phrases are typed: a voiced frame must also be 10 dB over the room, the mean level
+of the pauses, so that less of a song in the room stands there as words until the yap ends. The measure is the room and never the
+speaker's loudest word: people say one phrase 14 dB under another. It keeps no song out for certain. One that begins in the middle of a yap in a
+quiet room is taken for a voice, however far under the speaker, and stands there; loudness alone cannot tell it from a quiet phrase. Such words can be typed too, since the typed text is not judged by the room. Its phrase also goes on over pauses of up to 800 ms, or a quiet word between two of them would never be seen. A window that cannot be
+read, or a worker that has died, gives the whole preview's words instead, those of the pop-up's judge (the last guess for a
 phrase whose preview did not finish; across an 8 s cut a few words can repeat) and an error, and
 a worker that died is built again for the next yap. A preview read that fails shows nothing in the
 pop-up and the yap goes on; the final reading reports a failing engine. Models are the GGUF files in `nix/models.nix`; the binary reads
-`$TAPTOYAP_MODEL_DIR/parakeet.gguf` and `whisper.gguf` (or `engine.model`). A local model that breaks
+`$TAPTOYAP_MODEL_DIR/parakeet.gguf`, `whisper.gguf` and `cohere.gguf` (or `engine.model`). A local model that breaks
 (after a graphics error Metal refuses every read until its backend is made anew) is loaded again within the same read,
 which then reads the same audio once more. `TAPTOYAP_TRACE=1`
-makes the worker log each reading's place, length, peak and text on stderr.
+makes the worker log each reading's place, length, peak and text on stderr. Without it too the core logs one line of
+times per yap with no words in it (`a yap ended after`): the quiet before the end, how far in the first
+words came, how loud the speech was (the mean over what the judge took for the speaker, in dBFS), the sound read, the wait before the
+final reading, that reading with the model's encoder and decoder in it, and the time from the yap's end to its text at
+the typist. On a Mac `task app-open` keeps that log in `target/taptoyap.log`, `task app-install` in `~/Library/Logs/taptoyap.log`. About 3 s of quiet in a yap
+with words (10 s without) that was ended by hand means that the tap never arrived.
 
 Everything reaches the core as a message on one channel, so states cannot interleave. Time is
-counted in audio received, not by the clock (the stall check is the one wall-clock reading). The core waits for the final reading (a local model that has not answered in 10 s plus three times
+counted in audio received, not by the clock (the stall check is the one wall-clock reading). The core waits for the final reading (a local model that has not answered in 30 s plus three times
 the length of the speech is taken for hung (a bound for a hang, not a slow CPU): the preview's words are typed, the error shown, the model rebuilt for
 the next yap and the stuck thread left behind) and runs the
 tidy-up: a toggle waits behind them, so the tidy-up bounds its own time (`endpoint.timeout_secs`).
@@ -408,7 +457,7 @@ from the package's PATH). A yap that heard nothing hands over nothing.
   portal (`typing/portal.rs`): asked once, on a thread of its own, and its restore token kept in
   `$XDG_STATE_HOME/taptoyap/portal-token` (0600). GNOME shows a dot while a session is open, so each paste
   opens and closes its own; KDE notifies at each opening, so there one is held. A no holds until the
-  next start; a no or an open question is `Paste::Refused`, whose sentence the pop-up shows. Nothing is pasted until 250 ms after the last control command (the compositor bind
+  next start; a no or an open question is `Paste::Refused`, whose sentence the pop-up shows. On Linux nothing is pasted until 250 ms after the last control command (the compositor bind
   fires on release and the command follows at once), so a Super still held cannot become
   Super+Ctrl+V.
 - **An ordinary pop-up window** (GNOME) is given the keyboard when it opens, wanted or not. So it closes,

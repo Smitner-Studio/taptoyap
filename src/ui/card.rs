@@ -1,20 +1,21 @@
 //! The pop-up's card and what it shows: the one drawing of the pop-up, in both styles (the Super
 //! minimal capsule and the Full card with its figure), called by the pop-up window and by the
-//! settings panel's stage alike. `Card` holds what is on it (the newest words, the timer, the
-//! voice wave, the figure's light) and takes the core's events; `render` draws it.
+//! settings panel's stage alike. `Card` holds what is on it (the newest words, the timer, and the
+//! feel, which moves the bars and the figure) and takes the core's events; `render` draws it.
 
+use super::feel::{self, BAR_ASLEEP, BAR_LIT, Bars, FULL_BARS, Feel, MINIMAL_BARS};
 use super::full;
-use super::line::{Line, Piece, SPACE, fit_from, slot};
+use super::line::{Line, slot};
 use super::popup::FRAME;
+use super::slide::{Drawn, Measured, Slide};
 use crate::config::PopupStyle;
 use crate::event::Event;
-use crate::persona::Persona;
 use gpui::{
-    AnyElement, FontWeight, RenderImage, SvgRenderer, TextRun, Window, black, div, img, prelude::*,
-    px, rgb, rgba,
+    AnyElement, FontWeight, Hsla, StyledText, TextRun, Window, black, div, img, prelude::*, px,
+    rgb, rgba,
 };
-use std::sync::Arc;
-use std::time::Instant;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
 pub const MINIMAL: (f32, f32) = (320.0, 34.0);
 pub const FULL: (f32, f32) = (full::WIDTH, full::HEIGHT);
@@ -29,13 +30,12 @@ pub fn frame_dt(last: &mut Instant, now: Instant) -> f32 {
     dt
 }
 
-/// The voice wave keeps this many of the recent levels, one every `WAVE_STEP` seconds; a style
-/// draws as many of the newest as it has room for.
-pub const WAVE: usize = 10;
-const WAVE_STEP: f32 = 0.083;
+/// No chunk of audio for this long: none comes any more. Longer than the unevenness of a microphone.
+const LATE: Duration = Duration::from_millis(100);
+
 /// The width in pixels of each style's line of words: the card less its padding and what shares
 /// the row, at `LINE_SIZE`.
-const MINIMAL_LINE: f32 = 181.0;
+const MINIMAL_LINE: f32 = 187.0;
 const FULL_LINE: f32 = 274.0;
 const LINE_SIZE: f32 = 13.0;
 /// The line's one height, and a word's within it: a word's dotted underline sits at the foot of
@@ -44,7 +44,8 @@ const LINE_HEIGHT: f32 = 21.0;
 const WORD_HEIGHT: f32 = 16.0;
 /// How dim the newest words are, against the text's own colour.
 const NEWEST: f32 = 0.6;
-/// The dotted underline of an unsure word: the label's grey.
+const TEXT: u32 = 0xd4d6da;
+/// The dotted underline of an unsure word.
 const UNDERLINE: u32 = 0x8d94a5;
 /// An alarm's red: the card's edge, and the line's text.
 const ALARM_EDGE: u32 = 0xff4d4f;
@@ -63,68 +64,100 @@ pub fn size(style: PopupStyle) -> (f32, f32) {
 pub struct Card {
     /// The words, and how each is drawn.
     words: Line,
-    /// Said in the words' place while it holds, and whether it is an alarm: the card goes red.
+    /// Where they stand, laid out by the next drawing if they changed at that moment: only a window can
+    /// measure them.
+    slide: RefCell<Slide>,
+    unlaid: Cell<Option<Instant>>,
+    /// The yap is over: the words stand still.
+    over: bool,
+    /// Said in the words' place while they hold. A failure goes before a notice, and the card is red.
     notice: Option<String>,
-    alarm: bool,
+    failure: Option<String>,
     secs: u64,
-    /// The loudest level, 0.0 to 1.0, since the wave last took one.
-    peak: f32,
-    /// The meter's recent levels, the newest last, and the time since the last one was taken.
-    wave: [f32; WAVE],
-    wave_clock: f32,
-    /// The Full card's figure: lit while words arrive, dark between them.
+    /// What the voice moves, and up to when it has heard.
+    feel: Feel,
+    heard: Instant,
+    /// The person asked for less motion.
+    calm: bool,
+    /// The bars as last drawn.
+    shown: ([u8; feel::BARS], u32),
+    /// The Full card's lemon.
     pub figure: full::Stage,
 }
 
 impl Card {
-    pub fn new(svg: SvgRenderer) -> Card {
+    pub fn new() -> Card {
         Card {
             words: Line::default(),
+            slide: RefCell::default(),
+            unlaid: Cell::default(),
+            over: false,
             notice: None,
-            alarm: false,
+            failure: None,
             secs: 0,
-            peak: 0.0,
-            wave: [0.0; WAVE],
-            wave_clock: 0.0,
-            figure: full::Stage::new(svg),
+            feel: Feel::default(),
+            heard: Instant::now(),
+            calm: super::calm(),
+            shown: Default::default(),
+            figure: full::Stage::new(),
         }
     }
 
-    /// A line that stands in for the words (a wait, a failure to paste); `None` brings the words
-    /// back. An `alarm` turns the card's edge and the line red. True when what is drawn changed.
-    pub fn notice(&mut self, text: Option<String>, alarm: bool) -> bool {
-        let alarm = alarm && text.is_some();
-        let changed = self.notice != text || self.alarm != alarm;
+    /// A line that stands in for the words (a wait, where they go); `None` brings the words back.
+    /// While a failure is told it stays under it. True when what is drawn changed.
+    pub fn notice(&mut self, text: Option<String>) -> bool {
+        let changed = self.failure.is_none() && self.notice != text;
         self.notice = text;
-        self.alarm = alarm;
-        self.figure.shocked = alarm;
         changed
     }
 
-    /// A new yap: no words, the timer at zero, the figure back to the silhouette.
+    /// What went wrong, which turns the card's edge and the line red. Only another failure, `None` or
+    /// a new yap takes it away. True when what is drawn changed.
+    pub fn failure(&mut self, text: Option<String>) -> bool {
+        let changed = self.failure != text;
+        self.figure.shocked = text.is_some();
+        self.failure = text;
+        changed
+    }
+
+    /// What stands in the words' place.
+    pub fn says(&self) -> Option<&str> {
+        self.failure.as_deref().or(self.notice.as_deref())
+    }
+
+    /// A new yap: no words, the timer at zero, the lemon asleep again.
     pub fn reset(&mut self) {
         self.notice = None;
-        self.alarm = false;
+        self.failure = None;
         self.words.clear();
+        self.slide = RefCell::default();
+        self.unlaid = Cell::default();
+        self.over = false;
         self.secs = 0;
+        self.feel = self.feel.next();
+        self.calm = super::calm();
         self.figure.reset();
     }
 
-    /// The yap is over: the newest words settle to full. True when what is drawn changed.
+    /// The yap is over: the newest words settle to full, and all stand. True when what is drawn changed.
     pub fn settle(&mut self) -> bool {
-        self.words.settle()
+        self.over = true;
+        let moved = self.slide.get_mut().moves();
+        self.slide.get_mut().land();
+        let dim = self.words.settle();
+        if dim {
+            self.unlaid.set(Some(Instant::now()));
+        }
+        dim || moved
     }
 
-    /// Take what the core said about the yap. True when what is drawn changed beyond the wave and
-    /// the figure, which the clock moves.
+    /// Take what the core said about the yap. True when what is drawn changed beyond the bars and
+    /// the figure, which `tick` draws.
     pub fn event(&mut self, event: &Event, now: Instant) -> bool {
         match event {
             Event::Level(rms) => {
-                self.peak = self.peak.max(super::level(*rms));
-                false
-            }
-            Event::Talking => {
-                self.figure.heard(now);
+                self.feel.hear(Some(*rms));
+                self.heard = now;
                 false
             }
             Event::Elapsed(d) => {
@@ -133,95 +166,103 @@ impl Card {
                 changed
             }
             Event::Words(w) => {
-                if self.words.take(&w.sure, &w.tentative) {
-                    self.figure.words(now);
-                }
+                self.words.take(&w.sure, &w.tentative);
+                self.unlaid.set(Some(now));
                 true
             }
             _ => false,
         }
     }
 
-    /// Move the wave, and the figure when `full`, on by `dt` seconds. True when what is drawn
-    /// changed.
+    /// Move the words and, when `full`, the figure on by `dt` seconds, and the feel to its rest once no sound
+    /// comes.
+    /// True when what is drawn changed since the last tick.
     pub fn tick(&mut self, now: Instant, dt: f32, full: bool) -> bool {
-        let wave = self.bars(WAVE, 11.0);
-        self.advance(dt);
-        let moved = full && self.figure.step(now, dt);
-        moved || wave != self.bars(WAVE, 11.0)
-    }
-
-    /// Move the wave on by `dt` seconds: it takes the loudest level of each step.
-    fn advance(&mut self, dt: f32) {
-        self.wave_clock += dt;
-        while self.wave_clock >= WAVE_STEP {
-            self.wave_clock -= WAVE_STEP;
-            self.wave.rotate_left(1);
-            self.wave[WAVE - 1] = std::mem::take(&mut self.peak);
+        let chunk = Duration::from_secs_f64(feel::CHUNK);
+        while !self.feel.still() && now.duration_since(self.heard) >= LATE {
+            self.feel.hear(None);
+            self.heard += chunk;
         }
+        let bars = self.look();
+        let mut moved = std::mem::replace(&mut self.shown, bars) != bars;
+        moved |= self.slide.get_mut().step(dt);
+        let face = self.feel.face(self.calm);
+        full && self.figure.step(now, dt, face) || moved
     }
 
-    /// Nothing is left on the wave: no sound is waiting to scroll off.
-    pub fn quiet(&self) -> bool {
-        self.peak == 0.0 && self.wave.iter().all(|v| *v == 0.0)
+    /// Something still moves on its own, the figure too when it is shown (`full`).
+    pub fn moves(&self, full: bool) -> bool {
+        // A window nobody can see is not drawn, so the wait for its drawing ends.
+        let laid = |at: Instant| at.elapsed() < Duration::from_secs(1);
+        !self.feel.still()
+            || full && self.figure.behind()
+            || self.slide.borrow().moves()
+            || self.unlaid.get().is_some_and(laid)
     }
 
-    /// The height in pixels of each of the newest `n` wave bars, a flat dot when nothing was
-    /// heard and `3 + max` at full scale.
-    pub fn bars(&self, n: usize, max: f32) -> Vec<f32> {
-        self.wave[WAVE - n..]
-            .iter()
-            .map(|v| 3.0 + (max * v).round())
-            .collect()
+    /// The bars as they are drawn: the height of each in half pixels over the lowest, in the Full card,
+    /// and their colour. What differs by less looks the same.
+    fn look(&self) -> ([u8; feel::BARS], u32) {
+        let span = 2.0 * (FULL_BARS.high - FULL_BARS.low);
+        let heights = self.feel.bars().map(|bar| (bar * span).round() as u8);
+        (heights, self.colour())
     }
 
-    /// The newest words that fit a line `width` pixels wide, each in a slot wide enough for its
-    /// bold form, led by an ellipsis if some were cut off at the front.
-    fn line(&self, window: &Window, width: f32) -> Vec<(Piece, f32)> {
-        let (mut pieces, hidden) = self.words.pieces();
-        let font = window.text_style().font();
-        let measure = |text: &str, bold: bool| {
-            let mut font = font.clone();
-            if bold {
-                font.weight = FontWeight::BOLD;
-            }
-            let run = TextRun {
-                len: text.len(),
-                font,
-                color: black(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let shaped = window.text_system().shape_line(
-                text.to_string().into(),
-                px(LINE_SIZE),
-                &[run],
-                None,
-            );
-            f32::from(shaped.width)
+    fn colour(&self) -> u32 {
+        let lit = self.feel.face(true).lit;
+        let part = |i: usize| (BAR_ASLEEP[i] + (BAR_LIT[i] - BAR_ASLEEP[i]) * lit).round() as u32;
+        part(0) << 16 | part(1) << 8 | part(2)
+    }
+
+    /// Give the words that changed their places on a line `width` pixels wide, the part `free` of it free.
+    fn lay(&self, window: &Window, width: f32, free: f64) {
+        let mut slide = self.slide.borrow_mut();
+        slide.aim(width, free, self.calm);
+        if self.unlaid.take().is_none() {
+            return;
+        }
+        let shaped = |text: &str, bold: bool| {
+            let run = run(text.len(), bold, window, black());
+            window
+                .text_system()
+                .shape_line(text.to_string().into(), px(LINE_SIZE), &[run], None)
         };
-        let widths: Vec<f32> = pieces
-            .iter()
-            .map(|p| slot(measure(&p.text, false), measure(&p.text, true)))
-            .collect();
-        let (start, elided) = fit_from(&widths, measure("…", false), width, hidden);
-        let mut line = Vec::with_capacity(pieces.len() - start + 1);
-        if elided {
-            let dots = Piece {
-                text: "…".into(),
-                look: Default::default(),
-                newest: false,
-            };
-            line.push((dots, measure("…", false)));
+        let (pieces, from) = self.words.pieces();
+        let words = pieces.into_iter().map(|piece| {
+            let (plain, bold) = (shaped(&piece.text, false), shaped(&piece.text, true));
+            let own = if piece.look.bold { &bold } else { &plain };
+            let ends = piece.text.char_indices().map(|(i, _)| i);
+            let ends = ends.chain([piece.text.len()]);
+            Measured {
+                stops: ends.map(|i| f32::from(own.x_for_index(i))).collect(),
+                width: slot(f32::from(plain.width), f32::from(bold.width)),
+                piece,
+            }
+        });
+        slide.lay(from, words.collect());
+        if self.over {
+            slide.land();
         }
-        line.extend(pieces.drain(start..).zip(widths.into_iter().skip(start)));
-        line
+    }
+
+    /// The words on one line that never wraps, never grows the card and keeps one height. Each word has a
+    /// slot of its own, as wide as its bold form, so a word turning bold or dim moves nothing: the newest
+    /// words are dimmer, a loud word is bold, an unsure one has a dotted underline.
+    fn line(&self, window: &Window, width: f32) -> gpui::Div {
+        let slide = self.slide.borrow();
+        div()
+            .relative()
+            .w(px(width))
+            .h(px(LINE_HEIGHT))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .children(slide.drawn().map(|word| drawn(&slide, word, window)))
     }
 
     /// The line under the meter: the notice when there is one, else the newest words.
-    fn row(&self, window: &Window, width: f32) -> gpui::Div {
-        match &self.notice {
+    fn row(&self, window: &Window, width: f32, free: f64) -> gpui::Div {
+        self.lay(window, width, free);
+        match self.says() {
             Some(text) => div()
                 .min_w(px(0.))
                 .h(px(LINE_HEIGHT))
@@ -230,33 +271,37 @@ impl Card {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .when(self.alarm, |d| d.text_color(rgb(ALARM_TEXT)))
-                .child(text.clone()),
-            None => words(self.line(window, width)),
+                .when(self.failure.is_some(), |d| d.text_color(rgb(ALARM_TEXT)))
+                .child(text.to_string()),
+            None => self.line(window, width),
         }
     }
 
-    /// The card's edge: grey, or red while an alarm stands.
+    /// The card's edge: grey, or red while a failure stands.
     fn edge(&self) -> gpui::Rgba {
-        if self.alarm {
+        if self.failure.is_some() {
             rgb(ALARM_EDGE)
         } else {
             rgba(0x3a3d4499)
         }
     }
 
-    /// The voice wave: thin grey bars centred on a line, flat dots between words.
-    fn meter(&self, n: usize, max: f32) -> impl IntoElement {
-        let bars = self
-            .bars(n, max)
-            .into_iter()
-            .map(|h| div().w(px(2.)).h(px(h)).rounded(px(1.)).bg(rgb(0x9aa3b5)));
+    /// The voice: yellow bars centred on a line, dots while it is quiet.
+    fn meter(&self, style: &Bars) -> impl IntoElement {
+        let colour = rgb(self.colour());
+        let bars = self.feel.bars().map(|bar| {
+            div()
+                .w(px(style.wide))
+                .h(px(style.low + (style.high - style.low) * bar))
+                .rounded(px(style.wide / 2.))
+                .bg(colour)
+        });
         div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(2.))
-            .h(px(16.))
+            .gap(px(style.gap))
+            .h_full()
             .children(bars)
     }
 
@@ -274,15 +319,9 @@ impl Card {
     }
 
     /// The card in `style` at `opacity`, `size(style)` big.
-    pub fn render(
-        &self,
-        style: PopupStyle,
-        persona: Persona,
-        opacity: f32,
-        window: &Window,
-    ) -> AnyElement {
+    pub fn render(&self, style: PopupStyle, opacity: f32, window: &Window) -> AnyElement {
         match style {
-            PopupStyle::Full => self.render_full(persona, opacity, window),
+            PopupStyle::Full => self.render_full(opacity, window),
             PopupStyle::Minimal => self.render_minimal(opacity, window),
         }
     }
@@ -301,22 +340,17 @@ impl Card {
             .border_color(self.edge())
             .rounded(px(MINIMAL.1 / 2.))
             .text_size(px(13.))
-            .text_color(rgb(0xd4d6da))
-            .child(self.meter(8, 9.0))
+            .text_color(rgb(TEXT))
+            .child(self.meter(&MINIMAL_BARS))
             .child(self.timer())
             .child(div().w(px(1.)).h(px(14.)).bg(rgb(0x3a3d44)))
-            .child(self.row(window, MINIMAL_LINE).flex_1())
+            .child(self.row(window, MINIMAL_LINE, feel::MINIMAL_FREE).flex_1())
             .into_any_element()
     }
 
-    /// The card: the figure at the left, standing by in the dark and lit while words arrive;
-    /// the label, meter and timer on top, the newest words below.
-    fn render_full(&self, persona: Persona, opacity: f32, window: &Window) -> AnyElement {
-        let label = if self.figure.lit > 0.5 {
-            "on the record"
-        } else {
-            "standing by"
-        };
+    /// The card: the figure at the left, dark while it sleeps and lit while it hears somebody; the
+    /// meter and the timer on top, the newest words below.
+    fn render_full(&self, opacity: f32, window: &Window) -> AnyElement {
         div()
             .size_full()
             .opacity(opacity)
@@ -327,105 +361,94 @@ impl Card {
             .border_color(self.edge())
             .rounded(px(14.))
             .text_size(px(13.))
-            .text_color(rgb(0xd4d6da))
-            .children(if self.figure.shocked {
-                vec![frame(self.figure.shocked_frame(persona), 1.0).into_any_element()]
-            } else {
-                vec![
-                    frame(self.figure.silhouette(persona), 1.0).into_any_element(),
-                    frame(self.figure.lit_frame(persona), self.figure.lit).into_any_element(),
-                    mouth(self.figure.mouth_sprite(persona), self.figure.lit).into_any_element(),
-                ]
-            })
+            .text_color(rgb(TEXT))
+            .children(self.figure.picture(window.scale_factor()).map(|picture| {
+                img(picture)
+                    .absolute()
+                    .left(px(CELL_LEFT))
+                    .bottom(px(0.))
+                    .w(px(full::CELL.0))
+                    .h(px(full::CELL.1))
+            }))
             .child(
                 div()
                     .absolute()
                     .left(px(80.))
                     .right(px(16.))
-                    .top(px(13.))
+                    .top(px(10.))
                     .flex()
                     .flex_col()
-                    .gap(px(7.))
+                    .gap(px(6.))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(10.))
-                            .h(px(18.))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(0x8d94a5))
-                                    .child(label),
-                            )
-                            .child(self.meter(WAVE, 11.0))
-                            .child(div().flex_1())
-                            .child(self.timer()),
+                            .justify_between()
+                            .h(px(22.))
+                            .child(self.meter(&FULL_BARS))
+                            // On the line it has beside the bars' middle, a pixel lower.
+                            .child(div().pt(px(2.)).child(self.timer())),
                     )
-                    .child(self.row(window, FULL_LINE)),
+                    .child(self.row(window, FULL_LINE, feel::FREE)),
             )
             .into_any_element()
     }
 }
 
-/// One line of words that never wraps, never grows the card and keeps one height. Each word has
-/// a slot of its own, as wide as its bold form, so a word turning bold or dim moves nothing:
-/// the newest words are dimmer, a loud word is bold, an unsure one has a dotted underline.
-fn words(pieces: Vec<(Piece, f32)>) -> gpui::Div {
+fn run(len: usize, bold: bool, window: &Window, color: Hsla) -> TextRun {
+    let mut font = window.text_style().font();
+    if bold {
+        font.weight = FontWeight::BOLD;
+    }
+    TextRun {
+        len,
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+/// One word on the line. At the left edge each of its letters has as much colour as its place leaves it.
+fn drawn(
+    slide: &Slide,
+    Drawn {
+        word,
+        left,
+        opacity,
+    }: Drawn,
+    window: &Window,
+) -> gpui::Div {
+    let (text, look) = (&word.piece.text, word.piece.look);
+    let colour = |x: f32| Hsla::from(rgb(TEXT)).opacity(slide.edge(x));
+    let runs = if slide.edge(left) == 1.0 {
+        vec![run(text.len(), look.bold, window, colour(left))]
+    } else {
+        let letters = text.chars().zip(word.stops.windows(2));
+        let letter = |(c, stop): (char, &[f32])| {
+            let middle = left + (stop[0] + stop[1]) / 2.0;
+            run(c.len_utf8(), look.bold, window, colour(middle))
+        };
+        letters.map(letter).collect()
+    };
+    let dim = if word.piece.newest { NEWEST } else { 1.0 };
+    let edge = slide.edge(left + word.width / 2.0);
     div()
-        .min_w(px(0.))
-        .h(px(LINE_HEIGHT))
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(SPACE))
-        .children(pieces.into_iter().map(|(piece, width)| {
-            let mut word = div()
-                .w(px(width))
-                .h(px(WORD_HEIGHT))
-                .line_height(px(WORD_HEIGHT))
-                .flex_none()
-                .child(piece.text);
-            if piece.look.bold {
-                word = word.font_weight(FontWeight::BOLD);
-            }
-            if piece.newest {
-                word = word.opacity(NEWEST);
-            }
-            if piece.look.unsure {
-                word = word
-                    .border_b_1()
-                    .border_dashed()
-                    .border_color(rgb(UNDERLINE));
-            }
-            word
-        }))
-}
-
-/// The figure's mouth, over the lit frame and fading in with it: the sprite sits at its pose's
-/// anchor in the cell (72x68, drawn from the card's left edge at `CELL_LEFT`).
-fn mouth(sprite: full::Sprite, opacity: f32) -> impl IntoElement {
-    img(sprite.image)
         .absolute()
-        .left(px(CELL_LEFT + sprite.left))
-        .top(px(sprite.top))
-        .w(px(sprite.width))
-        .h(px(sprite.height))
-        .opacity(opacity)
-}
-
-/// A baked frame in the card's left cell (72x68 for the 144x136 file), at `opacity`.
-fn frame(image: Arc<RenderImage>, opacity: f32) -> impl IntoElement {
-    img(image)
-        .absolute()
-        .left(px(CELL_LEFT))
-        .bottom(px(0.))
-        .w(px(72.))
-        .h(px(68.))
-        .opacity(opacity)
+        .top(px((LINE_HEIGHT - WORD_HEIGHT) / 2.))
+        .left(px(left))
+        .w(px(word.width))
+        .h(px(WORD_HEIGHT))
+        .line_height(px(WORD_HEIGHT))
+        .opacity(opacity * dim)
+        .when(look.unsure, |d| {
+            d.border_b_1()
+                .border_dashed()
+                .border_color(Hsla::from(rgb(UNDERLINE)).opacity(edge))
+        })
+        .child(StyledText::new(text.clone()).with_runs(runs))
 }
 
 #[cfg(test)]
@@ -435,7 +458,7 @@ mod tests {
     use std::time::Duration;
 
     fn card() -> Card {
-        Card::new(SvgRenderer::new(Arc::new(())))
+        Card::new()
     }
 
     fn said(sure: &str, tentative: &str) -> Event {
@@ -447,18 +470,29 @@ mod tests {
     }
 
     #[test]
-    fn the_wave_takes_the_loudest_level_of_each_step_and_flat_dots_stand_by() {
-        let now = Instant::now();
+    fn the_bars_and_the_lemon_wake_with_a_sound_and_rest_when_none_comes() {
+        let mut now = Instant::now();
         let mut c = card();
-        assert_eq!(c.bars(WAVE, 11.0), vec![3.0; WAVE], "flat dots at first");
-        for rms in [0.001, 0.3, 0.01] {
+        c.figure.draw();
+        c.tick(now, 0.016, true);
+        assert!(!c.tick(now, 0.016, true) && !c.moves(true), "nothing moves");
+        let asleep = c.look();
+        assert_eq!(asleep, ([0; feel::BARS], 0x6b560e));
+        for rms in [0.0001, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05] {
             c.event(&Event::Level(rms), now);
+            now += Duration::from_millis(20);
         }
-        c.advance(WAVE_STEP);
-        let newest = *c.bars(WAVE, 11.0).last().unwrap();
-        assert!(newest > 3.0, "the step kept the loud one: {newest}");
-        c.advance(WAVE_STEP);
-        assert_eq!(*c.bars(WAVE, 11.0).last().unwrap(), 3.0, "a quiet step");
+        assert!(c.tick(now, 0.016, true) && c.moves(true));
+        let (heights, colour) = c.look();
+        assert!(heights[feel::BARS / 2] > 10, "{heights:?}");
+        assert_eq!(colour, 0xffd21f);
+        now += Duration::from_secs(4);
+        assert!(c.tick(now, 0.033, true));
+        assert_eq!((c.look(), c.moves(true)), (asleep, false));
+        assert!(
+            !c.tick(now + feel::FRAME, 0.016, true),
+            "at rest nothing is drawn"
+        );
     }
 
     #[test]
@@ -481,42 +515,56 @@ mod tests {
     }
 
     #[test]
-    fn a_notice_stands_in_for_the_words_until_it_is_cleared_or_a_yap_begins() {
+    fn new_words_keep_the_card_moving_until_they_are_drawn_but_not_for_a_window_nobody_sees() {
         let mut c = card();
         c.event(&said("Hello", ""), Instant::now());
-        assert!(c.notice(Some("Waiting".into()), false));
-        assert!(
-            !c.notice(Some("Waiting".into()), false),
-            "the same line changes nothing"
-        );
-        assert_eq!(c.notice.as_deref(), Some("Waiting"));
-        assert!(c.notice(None, false));
-        assert_eq!(c.words.text(), "Hello", "the words were kept under it");
-        c.notice(Some("Waiting".into()), false);
-        c.reset();
-        assert_eq!(c.notice, None);
-        assert!(c.notice(Some("Lost".into()), true));
-        assert!(c.alarm, "an alarm reddens the card");
-        assert!(c.figure.shocked, "and shocks the figure");
-        assert!(!c.notice(Some("Lost".into()), true));
-        assert!(
-            c.notice(Some("Lost".into()), false),
-            "the tone is part of what is drawn"
-        );
-        c.notice(Some("Lost".into()), true);
-        c.reset();
-        assert!(!c.alarm, "a new yap clears the alarm");
-        assert!(!c.figure.shocked, "and the figure's shock");
-        assert!(!c.notice(None, true), "an alarm with no words is nothing");
+        assert!(c.moves(false));
+        c.event(&said("world", ""), Instant::now() - Duration::from_secs(2));
+        assert!(!c.moves(false));
     }
 
     #[test]
-    fn talking_lights_the_figure_and_the_card_has_one_size_per_style() {
-        let now = Instant::now();
+    fn a_notice_stands_in_for_the_words_until_it_is_cleared_or_a_yap_begins() {
         let mut c = card();
-        c.event(&Event::Talking, now);
-        c.figure.step(now, 1.0);
-        assert_eq!(c.figure.lit, 1.0);
+        c.event(&said("Hello", ""), Instant::now());
+        assert!(c.notice(Some("Waiting".into())));
+        assert!(
+            !c.notice(Some("Waiting".into())),
+            "the same line changes nothing"
+        );
+        assert_eq!(c.says(), Some("Waiting"));
+        assert!(c.notice(None));
+        assert_eq!(c.words.text(), "Hello", "the words were kept under it");
+        c.notice(Some("Waiting".into()));
+        c.reset();
+        assert_eq!(c.says(), None);
+    }
+
+    #[test]
+    fn a_failure_gives_way_to_another_failure_and_to_a_new_yap_and_to_nothing_less() {
+        let mut c = card();
+        assert!(c.failure(Some("Silent".into())));
+        assert!(c.figure.shocked, "it shocks the figure");
+        assert!(!c.failure(Some("Silent".into())));
+        assert!(!c.notice(Some("Waiting".into())), "nothing is drawn anew");
+        assert_eq!(c.says(), Some("Silent"));
+        assert!(c.failure(Some("Lost".into())));
+        assert_eq!(c.says(), Some("Lost"));
+        assert!(!c.notice(None));
+        assert_eq!(c.says(), Some("Lost"));
+        // Its time is over: what came meanwhile and still holds is told.
+        c.notice(Some("Waiting".into()));
+        assert!(c.failure(None));
+        assert_eq!(c.says(), Some("Waiting"));
+        assert!(!c.figure.shocked);
+        c.failure(Some("Lost".into()));
+        c.reset();
+        assert_eq!(c.says(), None);
+        assert!(!c.figure.shocked);
+    }
+
+    #[test]
+    fn the_card_has_one_size_per_style() {
         assert_eq!(size(PopupStyle::Full), (372.0, 68.0));
         assert_eq!(size(PopupStyle::Minimal), (320.0, 34.0));
     }
