@@ -10,6 +10,19 @@ advisory-db`, then `task lint`).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-24
+
+**The microphone opens on Ubuntu 24.04 too.**
+
+### Fixed
+
+- **On Ubuntu 24.04, and on any Linux with a PipeWire older than 1.4, the app never heard a word**: every yap ended at once with "Microphone stopped: is PipeWire on?". The app records with PipeWire's own `pw-cat` and gave it an option that the older ones refuse; now it asks `pw-cat` first. It was so in every version up to 0.3.1. We had tried those on Ubuntu 24.04 with a recording in place of the microphone, and so did not see it. NixOS, where the package brings its own `pw-cat`, and the Mac were never touched.
+- **A microphone that does not open says why**: that PipeWire does not answer, or in `pw-cat`'s own words what it did not like. Before, the pop-up asked whether PipeWire is on, whatever had happened.
+
+### Changed
+
+- **The README** says how the Linux download is tried now: with a recording played into a virtual microphone, so that it goes the way your voice goes.
+
 ## [0.3.1] - 2026-12-24
 
 **A mend for made-up endings with Cohere, the lemon's own words in yellow, and a tidy-up that only tidies.**

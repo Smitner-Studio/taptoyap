@@ -201,7 +201,7 @@ switch, and delete `~/.config/taptoyap`.
 <summary>Install on other distros</summary>
 
 Tried on Ubuntu 26.04 and 24.04, Debian 13, Fedora 45 and Arch (December 2026), each on its own Sway,
-with a recording in place of a microphone. Hyprland and niri take the words the same way as Sway. GNOME and KDE Plasma
+with a recording played into a virtual microphone. Hyprland and niri take the words the same way as Sway. GNOME and KDE Plasma
 ask you first: see "On GNOME and KDE Plasma" in the README.
 
 **1. Get it.** The download is for x86_64 processors with AVX2 (most since 2013) and needs glibc 2.39 or newer:

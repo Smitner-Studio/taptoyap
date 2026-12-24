@@ -375,7 +375,9 @@ really captures (digital silence before the first real sample, as an earbud swit
 delivers, is dropped), so the core's first chunk is the first real audio and the start click can
 play off it. `TAPTOYAP_WAV=<16 kHz mono wav>` plays a clip at the speed of speech instead (then
 silence, so quiet-end fires). No audio for 2 s (5 s before the first chunk) ends the yap with an
-error.
+error. A `pw-cat` from before PipeWire 1.4 (Ubuntu 24.04 has 1.0.5) refuses `--raw`, and without it gives the
+raw sound that a newer one gives only with it, so its own help is asked which it is
+(`pipewire::knows_raw`). If it ends by itself, its first line on stderr tells the person why.
 
 **One judge of speech.** `phrase.rs` runs on the core's thread over every chunk (20 ms frames,
 an adaptive floor that drops at once and rises 3 dB a second, speech 12 dB over it and above
