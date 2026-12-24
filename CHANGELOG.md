@@ -10,6 +10,18 @@ advisory-db`, then `task lint`).
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-25
+
+**On Ubuntu's own desktop, GNOME, your words are typed.**
+
+### Fixed
+
+- **On Ubuntu's own desktop, GNOME, no yap was ever typed**: every one was heard right, and then the pop-up said "Went nowhere!". The app hands the words to `wl-copy` there and asks it to keep them out of the clipboard history, with a switch that wl-clipboard has only since 2.3.0; Ubuntu 26.04 brings 2.2.1, which refuses it. Now the words go without that switch then. Sway, Hyprland, niri and KDE were never touched.
+
+### Changed
+
+- **The README** says that on GNOME a clipboard history may keep your words where wl-clipboard is older than 2.3.0.
+
 ## [0.3.2] - 2026-12-24
 
 **The microphone opens on Ubuntu 24.04 too.**

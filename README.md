@@ -126,7 +126,8 @@ front, to paste there, and where the pointer is, for the pop-up's lemon to look 
 the lemon in the menu bar, it asks macOS each second which programs are recording and from which device, to tell you
 when a call has your earbud. At the start it reads the shortcuts of Dictation and Siri. It writes the
 clipboard and never reads it. What it pastes is marked so clipboard histories skip it; words it could
-not paste are not, so a history may keep them. On a Mac the words are for that Mac alone: Handoff
+not paste are not, so a history may keep them. On GNOME this needs wl-clipboard 2.3.0 or newer; with an older
+one, as on Ubuntu 26.04, a history may keep them. On a Mac the words are for that Mac alone: Handoff
 does not offer them to your other devices.
 
 **Remove it.** Quit it from the menu bar. These lines remove, in this order, its permissions, the

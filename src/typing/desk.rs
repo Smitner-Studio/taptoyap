@@ -239,15 +239,11 @@ impl Desk for WaylandDesk {
     }
 
     fn set(&mut self, text: &str, sensitive: bool) -> Result<()> {
-        let mut cmd = Command::new("wl-copy");
-        if sensitive {
-            cmd.arg("--sensitive");
-        }
-        cmd.args(["--type", TEXT]);
-        match run(&mut cmd, Some(text.as_bytes()), false)? {
-            r if r.ok => Ok(()),
-            _ => Err(Error::new("wl-copy failed")),
-        }
+        copy(sensitive, |mark| {
+            let mut cmd = Command::new("wl-copy");
+            cmd.args(mark).args(["--type", TEXT]);
+            Ok(run(&mut cmd, Some(text.as_bytes()), false)?.ok)
+        })
     }
 
     /// Served from here when the compositor has data-control, so the reads can be counted; else
@@ -302,6 +298,18 @@ impl Desk for WaylandDesk {
     }
 }
 
+/// Copy by `wl_copy`, which is given its options and says whether the words were taken. The mark
+/// `--sensitive` came with wl-clipboard 2.3.0; an older one, such as Ubuntu 26.04's, ends with an
+/// error on it and copies nothing. Then the words go without it: a history that may keep them is
+/// better than a yap that is never typed.
+fn copy(sensitive: bool, mut wl_copy: impl FnMut(&[&str]) -> Result<bool>) -> Result<()> {
+    if (sensitive && matches!(wl_copy(&["--sensitive"]), Ok(true))) || wl_copy(&[])? {
+        Ok(())
+    } else {
+        Err(Error::new("wl-copy failed"))
+    }
+}
+
 /// Watch `read` in steps of 10 ms (`wait` passes each) until it has held still for `quiet`, or
 /// `max` has passed; the last value. The time is the steps counted, so a test needs no clock.
 fn settled(
@@ -347,6 +355,24 @@ fn wtype(cmd: &mut Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::wl::Globals;
+
+    #[test]
+    fn a_wl_copy_that_does_not_know_the_mark_is_asked_again_without_it() {
+        for (sensitive, knows, asked) in [
+            (true, true, vec!["--sensitive"]),
+            (true, false, vec!["--sensitive", ""]),
+            (false, false, vec![""]),
+        ] {
+            let mut seen = vec![];
+            let copied = super::copy(sensitive, |mark| {
+                seen.push(mark.concat());
+                Ok(mark.is_empty() || knows)
+            });
+            assert!(copied.is_ok());
+            assert_eq!(seen, asked);
+        }
+        assert!(super::copy(true, |_| Ok(false)).is_err());
+    }
 
     #[test]
     fn only_a_compositor_without_a_virtual_keyboard_types_through_the_portal() {

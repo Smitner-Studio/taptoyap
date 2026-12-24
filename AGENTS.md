@@ -485,7 +485,8 @@ from the package's PATH). A yap that heard nothing hands over nothing.
   `None`, GNOME) takes every paste as landed, as before. A read proves a program took the
   words, not that a text field did (a browser view reads on Ctrl+V with no field), which is why
   the words stay on the clipboard whatever the verdict.
-- **Clipboard**: the yap's text, marked sensitive so clipboard history skips it, stays on the
+- **Clipboard**: the yap's text, marked sensitive so clipboard history skips it (not on GNOME with a
+  wl-clipboard older than 2.3.0, whose `wl-copy` has no such mark), stays on the
   clipboard after the paste, landed or not: a miss is one Ctrl+V away. The clipboard as it was
   before is neither kept nor put back (most dictation apps do the same). Words rescued to the
   clipboard (window never came back, paste failed, nobody read it) are not marked sensitive, so
