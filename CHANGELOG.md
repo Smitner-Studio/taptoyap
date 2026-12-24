@@ -10,6 +10,35 @@ advisory-db`, then `task lint`).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-24
+
+**A mend for made-up endings with Cohere, the lemon's own words in yellow, and a tidy-up that only tidies.**
+
+**You may have to act:** if you wrote a `tidy.prompt` that asks for more than tidying, such as another style or a
+translation, its answers are now refused and you get your words as you said them.
+
+**Known limits:**
+
+- With the automatic end switched off, Cohere may still make up words around a word that comes after a very long
+  pause, over about 20 seconds.
+- The tidy-up can take out a "like" that you meant, as in "my kids like cheese".
+
+### Added
+
+- **`taptoyap --version` says which commit it was built from**, as in `taptoyap 0.3.1 (1a2b3c4)`, so that a report of a fault can name the exact build.
+
+### Fixed
+
+- **Cohere made up words at the end of a long yap**, such as "And then we have the, the, the". It happened in yaps of a little over 30, 60 or 90 seconds: Cohere hears a long yap in parts, and wrote words for a part in which nobody spoke. Now every part has speech in it. We tried 140 recordings with three seconds of silence at the end: 0.3.0 made up an ending in 12, this version in none. The longest sound we tried was 145 seconds. With Whisper nothing changes.
+- **A yap you end before the microphone is open is no error**: the pop-up says "Too short to hear", without the red and the problem sound. If you end a yap after two seconds or more without any sound, it still says that none came from the microphone; if you do not end it, it says so after five.
+- **On Linux a word you say loudly is bold in the pop-up, as on a Mac.** On a desktop without the font the pop-up asks for first, which is most of them, every word looked the same.
+
+### Changed
+
+- **What the app itself says is yellow and stands where the voice meter was**: "I heard no words", "Go back to your app" (it was "Waiting for your app: go back to it", too long for its new place) and the like no longer stand where your words do. White is yours, yellow and a little heavier is the lemon's, and red still means that something failed.
+- **The tidy-up may only tidy**: this is for you if a chat server of your own cleans up your words; without one, nothing changes. Its answer is now compared with what you said, word by word. It may take out fillers and repeated words, change punctuation and capitals, and put right a name from your words list. If it does more, such as losing a "not" or changing a number, you get your words as you said them, and the problem sound plays each time. That goes for a number written another way too, "12" for "twelve"; the built-in instruction now asks the server to leave numbers alone.
+- **The README** says that the Linux download was tried on Arch and Ubuntu 24.04 too and does not start on Debian 12, and that you wait two seconds after quitting the old version before you put the new one in its place. It no longer compares the two speech models.
+
 ## [0.3.0] - 2026-12-24
 
 **The earbud tap you can rely on, a lemon that listens, and a second speech model.**

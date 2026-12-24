@@ -3,7 +3,7 @@
 //! test). The file is read here and nowhere else, when the config loads (at start and on every
 //! reload), and rides on `Config::words`; an old `[words]` table is moved into it (`migrate`). A word reaches the models as vocabulary, never as a
 //! replacement: `term` goes into the speech model's prompt (`prompt`), `term` plus `said` into the
-//! tidy-up's instruction (`spelled`), and `term` alone is what the tidy-up's guard allows.
+//! tidy-up's instruction (`spelled`), and what the tidy-up's guard lets a model put right.
 
 use crate::config::{Config, EngineKind};
 use serde::Deserialize;

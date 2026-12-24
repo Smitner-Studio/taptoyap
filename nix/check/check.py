@@ -515,7 +515,7 @@ def walk():
     wait("words in the pop-up", lambda: shows(lambda t: len(known & set(words(t))) >= 2), 120)
     say(f"  the pop-up showed {seen[-1]!r}")
     end_by_tap()
-    wait("the pop-up says that the words wait", lambda: shows(lambda t: "wait" in t.lower()), 7)
+    wait("the pop-up says that the words wait", lambda: shows(lambda t: "go back" in t.lower()), 7)
     say(f"  then it showed {seen[-1]!r}")
     back = time.monotonic()
     letter.focus()

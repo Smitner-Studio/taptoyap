@@ -72,10 +72,10 @@ pub enum Event {
     /// A yap did not start, was stopped by something else than its person, or could not all be read: the
     /// one plain sentence for that (`Error::plain`). An `Error` with the exact words went before it.
     Failed(String),
-    /// A yap is over in which nothing was said, as far as could be heard, whatever ended it but `Off`. Nothing has
-    /// failed: what has is told as `Failed`, and this does not follow it; a yap in which no sound came at all is
-    /// `Failed` too.
-    Unheard,
+    /// A yap is over in which nothing was said, as far as could be heard, whatever ended it but `Off`, with the
+    /// sentence for it. Nothing has failed: what has is told as `Failed`, and this does not follow it; a yap of
+    /// two seconds or more in which no sound came at all is `Failed` too.
+    Unheard(&'static str),
     /// What became of the ended yap's words (see `Paste`). Never carries the words.
     Paste(Paste),
     /// A reload applied this config (the settings window and the tray redraw from it).

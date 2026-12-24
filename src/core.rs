@@ -41,6 +41,9 @@ const STALL_CHECK: Duration = Duration::from_millis(500);
 const NO_MICROPHONE: &str = "Can't open the microphone";
 const NO_ENGINE: &str = "The speech engine did not start";
 const NO_SOUND: &str = "No sound came from the microphone";
+/// How a yap without words ends when nothing failed.
+pub const UNHEARD: &str = "I heard no words";
+const TOO_SHORT: &str = "Too short to hear";
 /// What comes this soon after a yap began, by whatever trigger, still belongs to the gesture that began it
 /// and does not end it: a third press of the key, a tap told twice. It counts from the beginning and not
 /// from the last press, so nobody who drums on the key holds the yap open; and from when the taps were made, not
@@ -651,16 +654,21 @@ impl Core {
         self.rebuild |= self.transcriber.as_ref().is_some_and(Transcriber::died);
     }
 
-    /// End the yap, and say so when there was nothing in it. If no sound ever came that is what is wrong, and
-    /// not the person's silence: a microphone that is still opening has told no reason yet. Not for `Off`:
-    /// whoever switches the app off asked for no words.
+    /// End the yap, and say so when there was nothing in it. If no sound came, a yap younger than `STALL` was
+    /// over before its microphone had opened; in a longer one something is wrong with the microphone. Not for
+    /// `Off`: whoever switches the app off asked for no words.
     fn end(&mut self) {
-        let sound = self.yap.as_ref().is_some_and(|y| y.samples > 0);
+        let yap = self.yap.as_ref();
+        let sound = yap.is_some_and(|y| y.samples > 0);
+        // Without a sound this is still the time the yap began.
+        let short = yap.is_some_and(|y| y.last_audio.elapsed() < STALL);
         if self.end_yap(State::Idle) {
             return;
         }
         if sound {
-            self.bus.publish(Event::Unheard);
+            self.bus.publish(Event::Unheard(UNHEARD));
+        } else if short {
+            self.bus.publish(Event::Unheard(TOO_SHORT));
         } else {
             let error = Error::new("the yap ended before any sound came from the microphone");
             self.error(format!("capture: {error}"));

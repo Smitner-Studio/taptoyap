@@ -546,7 +546,7 @@ fn a_yap_that_ends_by_itself_without_words_says_so_too() {
     let mut wrong = false;
     wait_for(&events, |e| {
         wrong |= matches!(e, Event::Error(_) | Event::Failed(_));
-        *e == Event::Unheard
+        *e == Event::Unheard(core::UNHEARD)
     });
     assert!(!wrong);
     assert_eq!(state_of(handle.status()), State::Idle);
@@ -558,23 +558,33 @@ fn a_yap_with_next_to_no_voice_types_nothing_and_says_so_without_an_error() {
     for chunks in [room(500), [room(60), voice(60), room(300)].concat()] {
         let (typed, events) = short_yap(chunks, Command::Toggle);
         assert!(typed.is_empty(), "{typed:?}");
-        assert!(events.contains(&Event::Unheard));
+        assert!(events.contains(&Event::Unheard(core::UNHEARD)));
         let wrong = |e: &Event| matches!(e, Event::Error(_) | Event::Failed(_));
         assert!(!events.iter().any(wrong), "{events:?}");
     }
     // Whoever switches the app off asked for no words.
     let (_, events) = short_yap(room(500), Command::Off);
-    assert!(!events.contains(&Event::Unheard));
+    assert!(!events.iter().any(|e| matches!(e, Event::Unheard(_))));
 }
 
 #[test]
-fn a_yap_that_ends_before_any_sound_came_tells_of_the_microphone_and_not_of_words() {
+fn a_yap_ended_before_any_sound_came_was_too_short_and_only_a_long_one_is_a_failure() {
     // A microphone that is still opening: it has neither sound nor a reason to give.
     let (handle, events, sink) = scripted(|_| Box::new(StubEngine), Vec::new(), false);
+    let wrong = |e: &Event| matches!(e, Event::Error(_) | Event::Failed(_));
+    let calm = |e: &Event| matches!(e, Event::Unheard(_));
+    let short = Event::Unheard("Too short to hear");
     handle.toggle();
     assert_eq!(tap_to_end(&handle), State::Idle);
     let told: Vec<Event> = events.try_iter().collect();
-    assert!(!told.contains(&Event::Unheard), "{told:?}");
+    assert!(told.contains(&short), "{told:?}");
+    assert!(!told.iter().any(wrong), "{told:?}");
+
+    handle.toggle();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(tap_to_end(&handle), State::Idle);
+    let told: Vec<Event> = events.try_iter().collect();
+    assert!(!told.iter().any(calm), "{told:?}");
     let failed = Event::Failed("No sound came from the microphone".into());
     assert_eq!(told.iter().filter(|e| **e == failed).count(), 1, "{told:?}");
     assert!(told.iter().any(|e| matches!(e, Event::Error(_))));
@@ -677,7 +687,8 @@ fn a_microphone_that_breaks_is_told_and_the_words_so_far_are_typed() {
         assert_eq!(!sink.0.lock().unwrap().is_empty(), typed);
         // It was told why; that nothing was heard is no news.
         handle.status();
-        assert!(!events.try_iter().any(|e| e == Event::Unheard));
+        let unheard = |e: Event| matches!(e, Event::Unheard(_));
+        assert!(!events.try_iter().any(unheard));
     }
 }
 

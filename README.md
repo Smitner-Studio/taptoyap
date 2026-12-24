@@ -200,12 +200,12 @@ switch, and delete `~/.config/taptoyap`.
 <details>
 <summary>Install on other distros</summary>
 
-Tried on Ubuntu 26.04, Debian 13 and Fedora 45, each on its own Sway, with a recording in place of a
-microphone; not yet on Arch. Hyprland and niri take the words the same way as Sway. GNOME and KDE Plasma
+Tried on Ubuntu 26.04 and 24.04, Debian 13, Fedora 45 and Arch (December 2026), each on its own Sway,
+with a recording in place of a microphone. Hyprland and niri take the words the same way as Sway. GNOME and KDE Plasma
 ask you first: see "On GNOME and KDE Plasma" in the README.
 
 **1. Get it.** The download is for x86_64 processors with AVX2 (most since 2013) and needs glibc 2.39 or newer:
-Ubuntu 24.04, Debian 13, Fedora 40, or later (`ldd --version` says yours). Download the tarball and its `.sha256` from
+Ubuntu 24.04, Debian 13, Fedora 40, or later (`ldd --version` says yours). On Debian 12 it does not start. Download the tarball and its `.sha256` from
 [Releases](https://github.com/Smitner-Studio/taptoyap/releases), check it
 (`sha256sum -c taptoyap-*.tar.gz.sha256`), unpack it and put `taptoyap` on your `PATH`. On
 anything else, build it (step 2); that is not tried.
@@ -251,9 +251,9 @@ echo "06fc9923c09fb3ae878ea12c34d1be3ed18fad039ab14b4b045c7b6c40af56b2  whisper.
 
 If your config already has an `[engine]` block or an `engine.` line, name the file there yourself.
 
-**Cohere instead.** A second model (530 MB), in our tests with fewer wrong words in English than Whisper. It hears
-English only and does not use your words list. After step 3, this fetches it, checks it and puts it in Whisper's
-place, in the same way. If your config has a `name` for the engine already, it stops and says so:
+**Cohere instead.** A second model (530 MB). It hears English only and does not use your words list.
+After step 3, this fetches it, checks it and puts it in Whisper's place, in the same way. If your config has a
+`name` for the engine already, it stops and says so:
 
 ```sh
 cd ~/.local/share/taptoyap &&
@@ -283,8 +283,8 @@ Super, bind `taptoyap toggle` to a key instead. `taptoyap settings` opens the se
 `taptoyap off` pauses it.
 
 Start it now with `taptoyap open`; while it runs, the same command opens the settings. To quit, use the
-tray icon or `pkill -x taptoyap`. **To update**, quit it, put the new
-`taptoyap` in place of the old one and start it with `taptoyap open`.
+tray icon or `pkill -x taptoyap`. **To update**, quit it, wait two
+seconds until it is gone, put the new `taptoyap` in place of the old one and start it with `taptoyap open`.
 
 **To remove it**, delete the binary, the binds, `/etc/udev/rules.d/70-taptoyap-avrcp.rules`,
 `~/.config/taptoyap`, `~/.local/share/taptoyap` and `~/.local/state/taptoyap`.
@@ -319,8 +319,8 @@ notification, Remote Control Started, at the first yap after each later start.
 </details>
 
 Your desktop or distro not on the list, or not working yet? Make it work and send the fix as a pull
-request, or open an issue saying what works and what doesn't on yours. An agent that mended it for you
-asks you before it sends anything.
+request, or open an issue saying what works and what doesn't on yours, and what `taptoyap --version` prints. An agent
+that mended it for you asks you before it sends anything.
 
 ## Tell your agent
 
@@ -412,9 +412,9 @@ what is sent (your words or your voice, your words file and the key) and change 
 server on this computer or on a network you trust; for one further away, run a proxy or a tunnel that
 encrypts on this computer and give its address.
 
-The tidy-up loses no words: if the server fails, the words as heard are typed, the problem sound plays and the
-log says why. It leaves "at five, no wait, at six" as said; a big enough model can be asked to apply it in
-`tidy.prompt`.
+The tidy-up loses no words: if the server fails, or its answer does more than tidy, the words as heard are typed,
+the problem sound plays and the log says why. It leaves "at five, no wait, at six" as said; `tidy.prompt` can word the
+request otherwise, but an answer that rewrites is still refused.
 
 For the server to hear you too, set `engine.name = "endpoint"` and `engine.model` to its speech
 model (unset, `endpoint.model` is sent). The whole yap goes in one `POST {url}/audio/transcriptions`

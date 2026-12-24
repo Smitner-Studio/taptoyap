@@ -30,6 +30,12 @@ case "$HOME" in
     ;;
 esac
 export CFLAGS="${CFLAGS:-} $map" CXXFLAGS="${CXXFLAGS:-} $map"
+# What `taptoyap --version` says behind the version. Only a checkout has a commit, and only there is
+# git asked: a Mac without it answers the name with an offer to install it.
+if [ -e .git ]; then
+  TAPTOYAP_COMMIT=$(git describe --always --dirty --abbrev=7 --exclude '*' 2> /dev/null || true)
+  export TAPTOYAP_COMMIT
+fi
 cargo build --release --locked
 if grep -qF "$HOME" target/release/taptoyap; then
   echo "app: the program holds the path of your home folder" >&2
@@ -111,6 +117,8 @@ if ! grep -q 'flags=.*runtime' <<< "$signature"; then
   echo "app: the signature lacks the hardened runtime" >&2
   exit 1
 fi
+# One that does not start never takes the place of one that does.
+built=$("$in/MacOS/taptoyap" --version)
 # The old one goes with `new`; it was built without the hardened runtime if it is from before that,
 # and as long as a copy of such a one is about, code can be loaded into it.
 if [ -e "$app" ]; then
@@ -118,7 +126,7 @@ if [ -e "$app" ]; then
 fi
 mv "$new/Tap to Yap.app" "$app"
 if [ "$identity" = - ]; then
-  echo "app: ok $version signed=ad-hoc (macOS asks again after every build; task mac-cert makes a certificate that ends that)"
+  echo "app: ok $built signed=ad-hoc (macOS asks again after every build; task mac-cert makes a certificate that ends that)"
 else
-  echo "app: ok $version signed=\"$identity\""
+  echo "app: ok $built signed=\"$identity\""
 fi

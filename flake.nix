@@ -160,6 +160,9 @@
             common
             // {
               inherit cargoArtifacts;
+              # What `taptoyap --version` says behind the version. Every commit is a build of its own
+              # for that; the dependencies are not.
+              TAPTOYAP_COMMIT = self.shortRev or self.dirtyShortRev or "";
               nativeBuildInputs = common.nativeBuildInputs ++ [ pkgs.makeWrapper ];
               # The typing and click commands the binary runs (src/typing/desk.rs, src/ui/sounds.rs),
               # the microphone (`pw-cat`), where the models are (TAPTOYAP_MODEL_DIR), and the

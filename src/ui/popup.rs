@@ -35,9 +35,8 @@ pub(in crate::ui) const FRAME: Duration = Duration::from_millis(33);
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// How long the pop-up stays to say the words were not pasted.
 const UNPASTED_SHOWN: Duration = Duration::from_secs(4);
-/// How long it says that it heard nothing, and how.
+/// How long it says that it heard nothing.
 const UNHEARD_SHOWN: Duration = Duration::from_secs(2);
-const UNHEARD: &str = "I heard no words";
 /// How long the card outlasts a yap whose words are being pasted: a beat more than the paste
 /// waits for the trigger's key to be up.
 const PASTING: Duration = Duration::from_millis(350);
@@ -82,7 +81,7 @@ struct Popup {
     waiting: bool,
     /// The words were not pasted: the pop-up says so until then.
     unpasted_until: Option<Instant>,
-    /// Until when the card says `UNHEARD`.
+    /// Until when the card says that it heard nothing.
     unheard_until: Option<Instant>,
     /// The yap is over and its paste is on its way: the card stays until then, so a paste that
     /// fails does not make it leave and come back (macOS).
@@ -303,7 +302,8 @@ impl Popup {
             }
             Paste::Landed => {
                 self.waiting = false;
-                self.card.notice(None)
+                // A card that leaves fades as it is: the meter does not come back for it.
+                self.shown() && self.card.notice(None)
             }
             Paste::Unpasted | Paste::Refused(_) => {
                 self.waiting = false;
@@ -387,25 +387,29 @@ impl Popup {
                         dirty |= self.card.failure(Some(say.clone()));
                     }
                 }
-                Event::Unheard if !super::overlay() => {
-                    #[cfg(target_os = "linux")]
-                    crate::notify::tell(UNHEARD);
-                }
-                Event::Unheard => {
-                    self.unheard_until = Some(now + UNHEARD_SHOWN);
-                    dirty |= self.card.notice(Some(UNHEARD.into()));
+                Event::Unheard(say) => {
+                    if super::overlay() {
+                        self.unheard_until = Some(now + UNHEARD_SHOWN);
+                        dirty |= self.card.notice(Some(say.into()));
+                    } else {
+                        #[cfg(target_os = "linux")]
+                        crate::notify::tell(say);
+                    }
                 }
                 Event::Error(_) | Event::CaptureStarted => {}
             }
         }
         if self.unpasted_until.is_some_and(|t| now >= t) {
             self.unpasted_until = None;
-            dirty |= self.card.failure(None);
+            // A card that leaves fades in red. What shows it again clears it: a new yap, a wait, another failure.
+            if self.shown() {
+                dirty |= self.card.failure(None);
+            }
         }
         if self.unheard_until.is_some_and(|t| now >= t) {
             self.unheard_until = None;
             // The yap before may still wait for its window, and then says that here.
-            if !self.waiting {
+            if !self.waiting && self.shown() {
                 dirty |= self.card.notice(None);
             }
         }
@@ -476,11 +480,12 @@ fn sent_to(cfg: &Config, state: State) -> Option<String> {
     }
 }
 
-/// What the pop-up says while the words wait for the window the yap began in.
+/// What the pop-up says while the words wait for the window the yap began in: first what to do, so that dots can
+/// only cut the name.
 fn waiting(app: &str) -> String {
     match app {
-        "" => "Waiting for your app: go back to it".into(),
-        app => format!("Waiting for {app}: go back to it"),
+        "" => "Go back to your app".into(),
+        app => format!("Go back to {app}"),
     }
 }
 
@@ -533,6 +538,7 @@ fn wait_for(card: &mut Card, app: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::UNHEARD;
 
     #[test]
     fn where_the_words_go_does_not_cover_why_the_microphone_stopped() {
@@ -571,7 +577,7 @@ mod tests {
         let mut card = Card::new();
         card.failure(Some("The microphone is silent".into()));
         assert!(wait_for(&mut card, "firefox"));
-        assert_eq!(card.says(), Some("Waiting for firefox: go back to it"));
+        assert_eq!(card.says(), Some("Go back to firefox"));
     }
 
     #[test]
@@ -590,8 +596,8 @@ mod tests {
 
     #[test]
     fn each_notice_names_the_app_the_server_or_where_the_words_are() {
-        assert_eq!(waiting("firefox"), "Waiting for firefox: go back to it");
-        assert_eq!(waiting(""), "Waiting for your app: go back to it");
+        assert_eq!(waiting("firefox"), "Go back to firefox");
+        assert_eq!(waiting(""), "Go back to your app");
         #[cfg(target_os = "linux")]
         assert_eq!(unpasted(), "Went nowhere! Paste it from your clipboard.");
     }

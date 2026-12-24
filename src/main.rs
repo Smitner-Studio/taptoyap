@@ -20,7 +20,12 @@ fn main() -> ExitCode {
     let arg = std::env::args().nth(1);
     let result = match arg.as_deref() {
         Some("--version" | "-V") => {
-            println!("taptoyap {}", env!("CARGO_PKG_VERSION"));
+            let version = env!("CARGO_PKG_VERSION");
+            // Every build that leaves its checkout says which commit it is; a plain `cargo build` does not.
+            match option_env!("TAPTOYAP_COMMIT") {
+                Some(commit) if !commit.is_empty() => println!("taptoyap {version} ({commit})"),
+                _ => println!("taptoyap {version}"),
+            }
             Ok(())
         }
         Some("run") => run(),

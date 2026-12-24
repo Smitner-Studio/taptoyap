@@ -25,6 +25,7 @@
 //! a television that far under do not hold the yap open; sound within 20 dB does, until a tap.
 
 use crate::capture::SAMPLE_RATE;
+use std::ops::Range;
 use std::time::Duration;
 
 const FRAME: usize = (SAMPLE_RATE / 50) as usize; // 20 ms
@@ -79,6 +80,9 @@ pub struct Phrases {
     shown: bool,
     /// Every sealed piece that holds words, in order.
     sealed: Vec<Vec<f32>>,
+    /// Where each of them lies in all that was pushed, `heard` samples so far.
+    places: Vec<Range<usize>>,
+    heard: usize,
     piece: Vec<f32>,
     /// Per 20 ms frame of `piece`: its level and whether it was speech.
     frames: Vec<(f32, bool, bool)>,
@@ -124,6 +128,7 @@ impl Phrases {
             let level = db(frame);
             let over = level - self.floor(level);
             self.piece.extend_from_slice(frame);
+            self.heard += FRAME;
             let loud = !deaf && level >= SPEECH_MIN_DB;
             let voiced = loud
                 && over >= VOICE_OVER_FLOOR_DB
@@ -206,12 +211,19 @@ impl Phrases {
         std::mem::take(&mut self.sealed)
     }
 
+    /// Where the phrases of `speech` lie in all that was pushed.
+    pub fn places(&self) -> &[Range<usize>] {
+        &self.places
+    }
+
     /// Close the open piece: kept as a phrase if it holds words, else dropped. Starts a new piece.
     fn seal(&mut self) {
         let (words, spoken) = (self.words(), self.spoken());
+        let start = self.heard - self.piece.len();
         let mut piece = std::mem::take(&mut self.piece);
         if words {
             piece.truncate(spoken);
+            self.places.push(start..start + spoken);
             self.sealed.push(piece);
         }
         self.frames.clear();
@@ -233,6 +245,7 @@ impl Phrases {
                     .map(|i| i + 1)
             })
             .unwrap_or(self.frames.len());
+        let start = self.heard - self.piece.len();
         let rest = self.piece.split_off(at * FRAME);
         let rest_frames = self.frames.split_off(at);
         let mut first = std::mem::replace(&mut self.piece, rest);
@@ -245,6 +258,7 @@ impl Phrases {
             self.count(speech, voiced);
         }
         if words {
+            self.places.push(start..start + first.len());
             self.sealed.push(first);
         }
     }
@@ -775,6 +789,18 @@ mod tests {
         ];
         run(&mut seen, &audio);
         assert_eq!(seen.sealed().len(), 2);
+    }
+
+    #[test]
+    fn a_phrase_lies_where_its_place_says_also_one_cut_at_8_s() {
+        let sound = [room(300), voice(1500), room(2000), voice(9000), room(3000)].concat();
+        let mut seg = Phrases::default();
+        seg.push(&sound, false);
+        let speech = seg.speech();
+        assert_eq!((speech.len(), seg.places().len()), (3, 3));
+        for (phrase, place) in speech.iter().zip(seg.places()) {
+            assert!(*phrase == sound[place.clone()]);
+        }
     }
 
     #[test]

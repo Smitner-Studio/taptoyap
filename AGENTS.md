@@ -77,8 +77,9 @@ A test sits beside the code it judges; `tests/loop.rs` runs the whole loop on th
 **`main.rs`** owns the verbs (`run`, `open`, `toggle`, `status`, `on`, `off`, `reload`, `settings`, `tap`,
 `listen`, `words`) and wires the parts together: it builds `core::Parts` from the config, starts the
 typist, the clicks, the triggers and the UI, and on Quit waits for the typist to settle. Its seam
-is the control socket for the short-lived verbs. No test of its own: `tests/loop.rs` drives the
-same wiring.
+is the control socket for the short-lived verbs. `--version` names the commit as well: `TAPTOYAP_COMMIT`, which
+the flake, `bundle.sh` and the release workflow set when they build; a plain `cargo build` has none. No test of its
+own: `tests/loop.rs` drives the same wiring.
 
 **`core.rs`** (with `event.rs` and `control.rs`) is the one thread that owns the yap loop and the
 state, `off`, `idle`, `listening` or `finishing`. Everything reaches it as one message on one
@@ -121,11 +122,12 @@ the worker's unit tests against the stub, the server engine's against a one-shot
 **`tidy/`** owns the tidy-up. Its seam is
 `Tidy::run(text) -> Result<text>`: the core holds an `Option<Tidy>` built from the config (and
 rebuilt on reload), calls it once per yap over the final text, and on any `Err` types the words as
-heard and reports the problem; the answer guard (`guard.rs`) refuses a reply that adds words, drops
-half or answers the dictation. `endpoint/`, a directory of its own, is the OpenAI-compatible client both the tidy-up and the
+heard and reports the problem; the answer guard (`guard.rs`) lays the answer beside what
+was said and takes it only when every difference is on its short list: fillers and repeated words
+gone, marks and capitals, a listed name put right (numbers are not read, so "12" for "twelve" is refused). `endpoint/`, a directory of its own, is the OpenAI-compatible client both the tidy-up and the
 server engine use: one authenticated POST, the key read from `key_file` on every call, no socket
 without `endpoint.url`. `words/`, likewise, is the one place `words.jsonl` is read (the first 60 terms are Whisper's and the
-server engine's prompt; the tidy-up takes terms and `said`, its guard the terms); `Config::load` reads it
+server engine's prompt; the tidy-up takes terms and `said`, and so does its guard); `Config::load` reads it
 onto `Config::words`, so a changed file rebuilds like a changed engine. Tested by the tidy-up's unit tests (it is built only when
 asked for, and fails open on a bad status, a bad body, an unfinished answer, a timeout and a closed
 port), the guard's, the key test of `endpoint/` and the words tests (bad lines, the cap, the parser against `words.schema.json`), all against a one-shot stub
@@ -394,11 +396,16 @@ open until a tap, and is read. The core ends the yap once the quiet reaches
 no breath) it waits 10 s, or that setting if it is longer. The listening click, which sounds just after the
 first sound, is passed in as `deaf`: kept, never speech.
 
+In the pop-up white words are the person's and yellow ones, a step heavier, the app's own. A calm message (nothing heard, a wait, where the words go) stands in
+the meter's place once the yap is over, in the minimal capsule in the timer's too, and the words' line is empty. While the person talks the meter
+stays, since it shows them that they are heard, and the one message of that time (a server gets the voice) stands in the words' line. A failure is red, in that line.
+
 Every yap that ends without words, whatever ended it but `off`, is `Event::Unheard`: the pop-up says so for two seconds, in no
-red and with no sound, unless a failure was told. One that ends before any sound came from the microphone is a failure (`Event::Failed`) and says that.
+red and with no sound, unless a failure was told. One ended before any sound came was too short to hear, and is told as
+calmly; after 2 s without a sound it is a failure (`Event::Failed`) and says that.
 
 **One reader.** Parakeet (CPU), Whisper and Cohere (Vulkan, CPU if the GPU will not load; Cohere is told that
-it hears English, gets the yap's whole sound at the end if the judge heard speech in it (`Engine::whole_sound`),
+it hears English, gets the yap's whole sound at the end if the judge heard speech in it (`Engine::whole_sound`), its quiet too, in pieces of at most 35 s of like length, cut in a pause, each with speech in it (`with_pauses`; only of a pause of over 27 s can some be left out: a longer sound the library cuts itself, and for a piece that is all quiet Cohere wrote words nobody said),
 and if that reads as nonsense, `nonsense.rs`, the judge's phrases, as Whisper does) run through
 transcribe.cpp as an `Engine`: audio in, words out. Neither model streams, so the `Transcriber`
 (`transcribe/worker.rs`) does the yap's work on one worker thread that owns the engine. A phrase

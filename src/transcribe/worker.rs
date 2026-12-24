@@ -26,6 +26,9 @@ const GUESS_EVERY: usize = SAMPLE_RATE as usize * 3 / 10;
 const FIRST_GUESS: usize = SAMPLE_RATE as usize * 6 / 10;
 /// The final reading takes at most this much audio at once (Whisper's own window is 30 s).
 const WINDOW: usize = SAMPLE_RATE as usize * 30;
+/// The library cuts a sound longer than this itself, in its quietest place and with no eye for words. A piece without
+/// speech can come of it, and for one Cohere writes words nobody said.
+const UNCUT: usize = SAMPLE_RATE as usize * 35;
 /// A read of a local model is given this long, plus `SLOWEST` times its audio, before it is taken
 /// for hung, each read by its own length: a final reading that waits behind a guess is judged only
 /// once it runs. The bound is sized to catch a hang, not a slow read: Whisper on a CPU can read
@@ -204,7 +207,7 @@ impl Transcriber {
     }
 
     /// The yap ended: read its speech in windows of at most 30 s cut between phrases. An engine that wants
-    /// it so reads all of `sound` instead if there is speech in it, and those windows only if that fails. A window that
+    /// it so reads `sound` instead if there is speech in it (`with_pauses`), and those windows only if that fails. A window that
     /// cannot be read, or a worker that is gone or reads past its bound, gives the whole preview's words
     /// and a problem; such a worker is left behind (never joined) and read from no more. A yap
     /// with no speech reads nothing and waits for nothing, however long the guess in progress is;
@@ -226,7 +229,7 @@ impl Transcriber {
             };
             let mut failed = None;
             let mut read = if self.whole_sound {
-                self.ask(vec![sound], ended)
+                self.ask(with_pauses(&sound, phrases.places()), ended)
             } else {
                 self.ask(cut(), ended)
             };
@@ -390,6 +393,54 @@ fn windows(lens: &[usize], max: usize) -> Vec<Range<usize>> {
         }
     }
     out
+}
+
+/// All of `sound`, its quiet too, for the judge can miss a soft word there, in pieces of at most `UNCUT`, each with one of the
+/// phrases at least, which lie at `speech` (8 s long at most). Of a pause only what does not fit into a piece together
+/// with the phrase before it is left out, from its middle: that begins at 27 s.
+fn with_pauses(sound: &[f32], speech: &[Range<usize>]) -> Vec<Vec<f32>> {
+    if sound.len() <= UNCUT {
+        return vec![sound.to_vec()];
+    }
+    if speech.is_empty() {
+        return Vec::new();
+    }
+    let mut from = 0;
+    let nexts = speech[1..].iter().map(|phrase| phrase.start);
+    let units = speech.iter().zip(nexts.chain([sound.len()]));
+    let units = units.map(|(phrase, next)| {
+        let (mut unit, pause) = (sound[from..next].to_vec(), next - phrase.end);
+        let over = unit.len().saturating_sub(UNCUT);
+        let before = over.min(phrase.start - from); // the quiet before the first phrase goes first
+        let over = over - before;
+        let middle = phrase.end - from + (pause - over) / 2;
+        unit.drain(middle..middle + over);
+        unit.drain(..before);
+        from = next;
+        (unit, pause)
+    });
+    halved(&units.collect::<Vec<_>>())
+}
+
+/// Phrases, each with the pause behind it and that one's length, in one piece if they fit, else cut in two at the
+/// longest pause around the middle, and so on. Not filled up to the limit one by one: the last could be a mere word then,
+/// and Cohere writes "Thank you." after such a one.
+fn halved(units: &[(Vec<f32>, usize)]) -> Vec<Vec<f32>> {
+    let len: usize = units.iter().map(|(sound, _)| sound.len()).sum();
+    let mut at = 0;
+    let cut = |(i, (sound, pause)): (usize, &(Vec<f32>, usize))| {
+        at += sound.len();
+        (i + 1, at.abs_diff(len / 2), *pause)
+    };
+    let cuts: Vec<_> = units.iter().enumerate().map(cut).collect();
+    let cuts = &cuts[..units.len() - 1];
+    let near = cuts.iter().filter(|(_, off, _)| *off <= len / 4);
+    let longest = near.max_by_key(|(_, _, pause)| *pause);
+    let all = units.iter().flat_map(|(sound, _)| sound);
+    match longest.or_else(|| cuts.iter().min_by_key(|(_, off, _)| *off)) {
+        Some(&(i, ..)) if len > UNCUT => [halved(&units[..i]), halved(&units[i..])].concat(),
+        _ => vec![all.copied().collect()],
+    }
 }
 
 /// Dropped on a reload: the thread ends and the model is freed before the next loads. A read still
@@ -1268,6 +1319,78 @@ mod tests {
         fn whole_sound(&self) -> bool {
             true
         }
+    }
+
+    /// What Cohere is given of a yap, once it is seen that no piece is too long or without speech, and how many
+    /// samples it is not given: none of a voice.
+    fn given(parts: &[Vec<f32>]) -> (Vec<Vec<f32>>, usize) {
+        let loud = |sound: &[f32]| sound.iter().filter(|s| s.abs() > 0.05).count();
+        let sound = parts.concat();
+        let mut phrases = Phrases::default();
+        phrases.push(&sound, false);
+        phrases.speech();
+        let pieces = with_pauses(&sound, phrases.places());
+        assert!(pieces.iter().all(|p| p.len() <= UNCUT && loud(p) > 0));
+        let given = pieces.concat();
+        assert_eq!(loud(&given), loud(&sound));
+        assert!(given.len() < sound.len() || given == sound);
+        (pieces, sound.len() - given.len())
+    }
+
+    #[test]
+    fn no_piece_without_speech_is_read_wherever_the_last_word_falls() {
+        let (room, voice) = (|ms| tone(ms, 0.001), |ms| tone(ms, 0.14));
+        // Phrases of 2.6 s with pauses of 0.7 s, the last of them ended by quiet or by a tap.
+        for end in (30_000..=36_000).step_by(500) {
+            for quiet in [3000, 0] {
+                let mut parts = vec![room(end - 9 * 3300 + 700), voice(2600)];
+                for _ in 0..8 {
+                    parts.extend([room(700), voice(2600)]);
+                }
+                parts.push(room(quiet));
+                let (pieces, left_out) = given(&parts);
+                assert_eq!(left_out, 0);
+                let tiny = pieces.iter().any(|p| p.len() < 8 * 16_000);
+                assert!(pieces.len() == 1 || !tiny);
+            }
+        }
+        // A short sound needs no phrase to be read, and of a long one without any nothing is.
+        assert_eq!(with_pauses(&room(3000), &[]).len(), 1);
+        assert!(with_pauses(&room(36_000), &[]).is_empty());
+    }
+
+    #[test]
+    fn of_a_pause_only_what_does_not_fit_is_left_out_and_no_word_the_judge_missed() {
+        let (room, voice) = (|ms| tone(ms, 0.001), |ms| tone(ms, 0.14));
+        // A word too short for a phrase in the middle of 30 s of quiet.
+        let mut parts = vec![room(500), voice(2600), room(15_000), voice(140)];
+        parts.extend([room(15_000), voice(4000), room(3000)]);
+        let (pieces, left_out) = given(&parts);
+        assert_eq!((pieces.len(), left_out), (2, 0));
+        // Somebody thinks for 40 s before the first word, and before the last.
+        for (last, count) in [(2600, 2), (300, 2), (140, 1)] {
+            let parts = [room(40_000), voice(400), room(40_000), voice(last)];
+            let (pieces, left_out) = given(&parts);
+            assert_eq!(pieces.len(), count);
+            assert!(left_out > 0);
+        }
+    }
+
+    #[test]
+    fn a_long_sound_is_cut_in_the_longest_pause_around_its_middle_and_no_piece_is_a_mere_word() {
+        let (room, voice) = (|ms| tone(ms, 0.001), |ms| tone(ms, 0.14));
+        // Pauses of 2 s at 4 s, of 1.2 s at 17 s and of 0.6 s at 25 s: the second is it.
+        let mut parts = vec![room(500), voice(4000), room(2000), voice(5000)];
+        parts.extend([room(500), voice(5500), room(1200), voice(6800)]);
+        parts.extend([room(600), voice(7000), room(500), voice(5000)]);
+        let (pieces, _) = given(&parts);
+        // The judge keeps up to 0.3 s and what is over a pause of 0.4 s before a phrase.
+        let first = pieces[0].len() / 16;
+        assert_eq!(pieces.len(), 2);
+        assert!((17_500..=18_700).contains(&first), "{first}");
+        // The longest pause of all is the one before the last word, at 38 s.
+        parts.extend([room(3000), voice(300)]);
+        assert_eq!(given(&parts).0.len(), 2);
     }
 
     #[test]

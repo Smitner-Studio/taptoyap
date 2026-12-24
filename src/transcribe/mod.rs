@@ -79,7 +79,7 @@ pub trait Engine: Send {
     fn hear(&mut self, audio: &[f32]) -> Result<Said> {
         self.read(audio).map(Said::plain)
     }
-    /// True for an engine that is given the yap's whole sound at the end, once the phrase judge has heard
+    /// True for an engine that is given the yap's whole sound at the end, in pieces that each hold speech, once the phrase judge has heard
     /// speech in it: one that mostly keeps silent where nobody speaks loses more words to the
     /// judge's cutting than it writes for the pauses.
     fn whole_sound(&self) -> bool {

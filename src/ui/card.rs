@@ -11,8 +11,8 @@ use super::slide::{Drawn, Measured, Slide};
 use crate::config::PopupStyle;
 use crate::event::Event;
 use gpui::{
-    AnyElement, FontWeight, Hsla, StyledText, TextRun, Window, black, div, img, prelude::*, px,
-    rgb, rgba,
+    AnyElement, Font, FontWeight, Hsla, StyledText, TextRun, Window, black, div, img, prelude::*,
+    px, rgb, rgba,
 };
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
@@ -50,6 +50,8 @@ const UNDERLINE: u32 = 0x8d94a5;
 /// An alarm's red: the card's edge, and the line's text.
 const ALARM_EDGE: u32 = 0xff4d4f;
 const ALARM_TEXT: u32 = 0xff8a8c;
+/// The lemon's own words, the yellow of its lit bars. White ones are the person's.
+const LEMON: u32 = 0xffd21f;
 /// Where the figure's cell starts, from the card's left edge.
 const CELL_LEFT: f32 = 4.0;
 
@@ -70,7 +72,7 @@ pub struct Card {
     unlaid: Cell<Option<Instant>>,
     /// The yap is over: the words stand still.
     over: bool,
-    /// Said in the words' place while they hold. A failure goes before a notice, and the card is red.
+    /// Said while they hold, and the words are away. A failure goes before a notice, and the card is red.
     notice: Option<String>,
     failure: Option<String>,
     secs: u64,
@@ -103,7 +105,7 @@ impl Card {
         }
     }
 
-    /// A line that stands in for the words (a wait, where they go); `None` brings the words back.
+    /// What the lemon says (nothing heard, a wait, where the words go); `None` brings the words back.
     /// While a failure is told it stays under it. True when what is drawn changed.
     pub fn notice(&mut self, text: Option<String>) -> bool {
         let changed = self.failure.is_none() && self.notice != text;
@@ -120,9 +122,16 @@ impl Card {
         changed
     }
 
-    /// What stands in the words' place.
+    /// What is told in place of the words.
     pub fn says(&self) -> Option<&str> {
         self.failure.as_deref().or(self.notice.as_deref())
+    }
+
+    /// What of it stands in the meter's place: a notice, once the yap is over. Before that the meter
+    /// shows the person that they are heard, and the notice stands in the words' line.
+    fn at_meter(&self) -> Option<&str> {
+        let calm = self.over && self.failure.is_none();
+        self.notice.as_deref().filter(|_| calm)
     }
 
     /// A new yap: no words, the timer at zero, the lemon asleep again.
@@ -141,14 +150,15 @@ impl Card {
 
     /// The yap is over: the newest words settle to full, and all stand. True when what is drawn changed.
     pub fn settle(&mut self) -> bool {
-        self.over = true;
+        // What is told leaves the words' line for the meter's place.
+        let told = !std::mem::replace(&mut self.over, true) && self.notice.is_some();
         let moved = self.slide.get_mut().moves();
         self.slide.get_mut().land();
         let dim = self.words.settle();
         if dim {
             self.unlaid.set(Some(Instant::now()));
         }
-        dim || moved
+        dim || moved || told
     }
 
     /// Take what the core said about the yap. True when what is drawn changed beyond the bars and
@@ -259,20 +269,14 @@ impl Card {
             .children(slide.drawn().map(|word| drawn(&slide, word, window)))
     }
 
-    /// The line under the meter: the notice when there is one, else the newest words.
+    /// The line of the words: empty while the lemon speaks at the meter, and what is told otherwise goes
+    /// before them.
     fn row(&self, window: &Window, width: f32, free: f64) -> gpui::Div {
         self.lay(window, width, free);
         match self.says() {
-            Some(text) => div()
-                .min_w(px(0.))
-                .h(px(LINE_HEIGHT))
-                .line_height(px(LINE_HEIGHT))
-                .text_size(px(12.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .when(self.failure.is_some(), |d| d.text_color(rgb(ALARM_TEXT)))
-                .child(text.to_string()),
+            Some(_) if self.at_meter().is_some() => div().h(px(LINE_HEIGHT)),
+            Some(text) if self.failure.is_some() => told(text, ALARM_TEXT),
+            Some(text) => lemon(text),
             None => self.line(window, width),
         }
     }
@@ -339,12 +343,18 @@ impl Card {
             .border_1()
             .border_color(self.edge())
             .rounded(px(MINIMAL.1 / 2.))
+            .font_family(font(window).family)
             .text_size(px(13.))
             .text_color(rgb(TEXT))
-            .child(self.meter(&MINIMAL_BARS))
-            .child(self.timer())
-            .child(div().w(px(1.)).h(px(14.)).bg(rgb(0x3a3d44)))
-            .child(self.row(window, MINIMAL_LINE, feel::MINIMAL_FREE).flex_1())
+            .map(|card| match self.at_meter() {
+                // The meter alone has no room for a sentence.
+                Some(text) => card.child(lemon(text).flex_1()),
+                None => card
+                    .child(self.meter(&MINIMAL_BARS))
+                    .child(self.timer())
+                    .child(div().w(px(1.)).h(px(14.)).bg(rgb(0x3a3d44)))
+                    .child(self.row(window, MINIMAL_LINE, feel::MINIMAL_FREE).flex_1()),
+            })
             .into_any_element()
     }
 
@@ -360,6 +370,7 @@ impl Card {
             .border_1()
             .border_color(self.edge())
             .rounded(px(14.))
+            .font_family(font(window).family)
             .text_size(px(13.))
             .text_color(rgb(TEXT))
             .children(self.figure.picture(window.scale_factor()).map(|picture| {
@@ -386,7 +397,10 @@ impl Card {
                             .items_center()
                             .justify_between()
                             .h(px(22.))
-                            .child(self.meter(&FULL_BARS))
+                            .map(|top| match self.at_meter() {
+                                Some(text) => top.child(lemon(text).flex_1().mr(px(8.))),
+                                None => top.child(self.meter(&FULL_BARS)),
+                            })
                             // On the line it has beside the bars' middle, a pixel lower.
                             .child(div().pt(px(2.)).child(self.timer())),
                     )
@@ -396,8 +410,39 @@ impl Card {
     }
 }
 
-fn run(len: usize, bold: bool, window: &Window, color: Hsla) -> TextRun {
+/// A sentence of the app's own, on one line that ends in dots where the room does.
+fn told(text: &str, colour: u32) -> gpui::Div {
+    div()
+        .min_w(px(0.))
+        .h(px(LINE_HEIGHT))
+        .line_height(px(LINE_HEIGHT))
+        .text_size(px(12.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .text_color(rgb(colour))
+        .child(text.to_string())
+}
+
+/// What the lemon says, a step heavier than the person's words: in thin letters its yellow is paler than the
+/// lemon beside it.
+fn lemon(text: &str) -> gpui::Div {
+    told(text, LEMON).font_weight(FontWeight::SEMIBOLD)
+}
+
+/// The window's font by the name of a family that is installed. Most Linux desks lack the system font GPUI
+/// asks for; by that font's name it hands out another family's regular face there, whatever the weight.
+fn font(window: &Window) -> Font {
     let mut font = window.text_style().font();
+    let text = window.text_system();
+    if let Some(found) = text.get_font_for_id(text.resolve_font(&font)) {
+        font.family = found.family;
+    }
+    font
+}
+
+fn run(len: usize, bold: bool, window: &Window, color: Hsla) -> TextRun {
+    let mut font = font(window);
     if bold {
         font.weight = FontWeight::BOLD;
     }
@@ -538,6 +583,21 @@ mod tests {
         c.notice(Some("Waiting".into()));
         c.reset();
         assert_eq!(c.says(), None);
+    }
+
+    #[test]
+    fn a_notice_takes_the_meters_place_once_the_yap_is_over_and_a_failure_never_does() {
+        let mut c = card();
+        c.notice(Some("Voice goes to box.lan".into()));
+        assert_eq!(c.at_meter(), None, "the meter shows that they are heard");
+        assert!(c.settle(), "it moves there");
+        assert_eq!(c.at_meter(), Some("Voice goes to box.lan"));
+        c.failure(Some("Silent".into()));
+        assert_eq!((c.at_meter(), c.says()), (None, Some("Silent")));
+        c.failure(None);
+        assert_eq!(c.at_meter(), Some("Voice goes to box.lan"));
+        c.reset();
+        assert_eq!(c.at_meter(), None);
     }
 
     #[test]
