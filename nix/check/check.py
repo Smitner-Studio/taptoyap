@@ -1,7 +1,9 @@
 """task check: Tap to Yap used the way a person uses it, on a screen nobody sees.
 
-A headless Sway of its own, two GTK text fields, the packaged app with its default model, and a
-recording in place of the microphone. The taps go through `taptoyap tap down|up`, as a compositor's
+A headless Sway and a PipeWire of its own, a text field that speaks Wayland, one that speaks X11 and a terminal, the
+packaged app with its default model.
+The first yaps go through a microphone that PipeWire makes up, by the app's own command; those whose
+times are judged have a recording in its place. The taps go through `taptoyap tap down|up`, as a compositor's
 binds send them. The last line is `check: ok ...` with the times, or `check: red: ...`.
 
 The recording is President Kennedy's inaugural address of 1961-01-20, a work of the US government
@@ -134,11 +136,64 @@ def windows(node=None):
     return found
 
 
+class Keyboard:
+    """The person's keyboard, plugged in for as long as this lives. No tool at hand holds a key down on a desk without
+    devices, so it speaks the virtual keyboard's protocol itself (src/typing/virtual-keyboard.xml)."""
+
+    MAP = b"""xkb_keymap {
+        xkb_keycodes { include "evdev+aliases(qwerty)" }; xkb_types { include "complete" };
+        xkb_compat { include "complete" }; xkb_symbols { include "pc+us+inet(evdev)" };
+    };\0"""
+
+    def __init__(self):
+        self.wire = socket.socket(socket.AF_UNIX)
+        self.wire.connect(str(RUN / ENV["WAYLAND_DISPLAY"]))
+        self.answers = self.wire.makefile("rb")
+        # Object 1 is the display. Ours: 2 the registry, 3 an answer, 4 the seat, 5 the manager, 6 the keyboard.
+        self.ask(1, 1, 2)
+        offers = self.answered()
+        for number, what in ((4, b"wl_seat"), (5, b"zwp_virtual_keyboard_manager_v1")):
+            named = struct.pack("<I", len(what) + 1) + what + b"\0" * (4 - len(what) % 4)
+            name = re.search(b"(....)" + re.escape(named), offers, re.S)[1]
+            self.ask(2, 0, name + named, 1, number)
+        self.ask(5, 0, 4, 6)
+        with tempfile.TemporaryFile(buffering=0) as file:
+            file.write(self.MAP)
+            self.ask(6, 0, 1, len(self.MAP), fds=[file.fileno()])
+        self.answered()
+
+    def ask(self, target, request, *args, fds=()):
+        body = b"".join(a if isinstance(a, bytes) else struct.pack("<I", a) for a in args)
+        head = struct.pack("<II", target, (8 + len(body)) << 16 | request)
+        socket.send_fds(self.wire, [head + body], fds)
+
+    def answered(self):
+        """What the compositor says until it has seen all that was asked."""
+        self.ask(1, 0, 3)
+        said = b""
+        while True:
+            who, what = struct.unpack("<II", self.answers.read(8))
+            body = self.answers.read((what >> 16) - 8)
+            if who == 3:
+                return said
+            if who == 1 and what & 0xFFFF == 0:
+                raise Red(f"the desk took no keyboard from the check: {body!r}")
+            said += body
+
+    def hold_super(self, down):
+        self.ask(6, 1, 0, 125, down)
+        self.ask(6, 2, 64 * down, 0, 0, 0)
+        self.answered()
+
+
 class Field:
-    def __init__(self, name):
+    """A window that takes text, and a log of what it got and when."""
+
+    def __init__(self, name, args=None, **env):
         self.name, self.log = name, OUT / f"{name}.text"
-        self.pid = start(name, ["check-field", name, str(self.log)]).pid
-        self.id = wait(f"the field {name}", lambda: windows().get(self.pid), 30)["id"]
+        self.pid = start(name, args or ["check-field", name, str(self.log)], **env).pid
+        self.id = wait(f"the window {name}", lambda: windows().get(self.pid), 30)["id"]
+        fields.append(self)
 
     def changes(self):
         """(time, text) for each time its text changed."""
@@ -154,6 +209,26 @@ class Field:
     def focus(self):
         sway(f"[con_id={self.id}] focus")
         wait(f"the focus on {self.name}", lambda: windows().get(self.pid, {}).get("focused"), 5)
+
+
+class Terminal(Field):
+    """A program in a terminal, which reads what is pasted without waiting for Enter: nobody presses that."""
+
+    def __init__(self, name):
+        keeps = ["sh", "-c", 'stty raw -echo; exec cat > "$0"', str(OUT / f"{name}.text")]
+        super().__init__(name, ["foot", *keeps])
+
+    def changes(self):
+        if text := self.log.read_text(errors="replace") if self.log.exists() else "":
+            yield self.log.stat().st_mtime - time.time() + time.monotonic(), text
+
+
+fields = []
+
+
+def texts():
+    """What each window holds."""
+    return {field.name: field.text() for field in fields}
 
 
 def screen(name, area):
@@ -175,17 +250,20 @@ def popup():
 # The app, through what a person or their compositor calls.
 
 
-def status():
-    """The app's own answer to `status`, None while none runs."""
+def ask(line):
+    """The app's own answer to a line on its socket, nothing while none runs."""
     try:
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(120)
             s.connect(str(RUN / "taptoyap.sock"))
-            s.sendall(b"status\n")
-            line = s.makefile().readline()
+            s.sendall(f"{line}\n".encode())
+            return s.makefile().readline()
     except (FileNotFoundError, ConnectionError):
-        return None
-    return dict(f.split("=", 1) for f in line.split() if "=" in f) or None
+        return ""
+
+
+def status():
+    return dict(f.split("=", 1) for f in ask("status").split() if "=" in f) or None
 
 
 def state():
@@ -210,29 +288,44 @@ def configure(extra=""):
     CONFIG.write_text(f"[trigger]\nbluetooth_tap = false\n{engine}{extra}")
 
 
-def app(name, clip):
-    """Start the app, with every call that can address another machine recorded in OUT/name.calls.
+def reconfigure(extra):
+    configure(extra)
+    code, _, err = run(BIN, "reload")
+    if code:
+        raise Red(f"taptoyap reload failed: {err.strip()}")
+
+
+def app(name, clip=None):
+    """Start the app, every call that can address another machine recorded in OUT/name.calls. A `clip`
+    goes in place of its microphone, and then its log also has the words of each reading.
     `-D` leaves the app this process's own child, and `-E` marks the app but not strace. The app is
     stopped at these calls alone (`--seccomp-bpf`), so the model runs at its own speed."""
     record = ["strace", "-D", "-f", "-q", "--seccomp-bpf", "-e", f"trace={','.join(CALLS)}"]
     record += ["-e", "signal=none", "-o", str(OUT / f"{name}.calls")]
     record += ["-E", f"CHECK_APP={RUN}"]
-    return start(name, [*record, BIN, "run"], TAPTOYAP_WAV=str(clip), TAPTOYAP_TRACE="1")
+    clip = {"TAPTOYAP_WAV": str(clip), "TAPTOYAP_TRACE": "1"} if clip else {}
+    return start(name, [*record, BIN, "run"], **clip)
 
 
 def clipboard():
     return run("wl-paste", "--no-newline")[1]
 
 
-def begin():
+def copy_something_else():
     # Not `run`: wl-copy leaves a server behind that would hold its pipes open.
     quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     subprocess.run(["wl-copy", COPIED], env=ENV, timeout=10, **quiet)
     wait("the clipboard takes something else", lambda: clipboard() == COPIED, 3)
+
+
+def begin():
+    copy_something_else()
     if (now := state()) != "idle":
         raise Red(f"the app is {now}, not idle, before the double tap")
     tap(2)
-    wait("a double tap starts a yap", lambda: state() == "listening", 3)
+    # Its clock runs by the sound it gets, so an app that is deaf goes no further than this.
+    hears = lambda now: now and now["state"] == "listening" and int(now["elapsed_ms"]) > 0
+    wait("a double tap starts a yap that hears", lambda: hears(status()), 5)
 
 
 def end_by_tap():
@@ -291,29 +384,27 @@ def wrong(text):
 def read_whole():
     """The final reading worked. When it fails the app types the pop-up's guesses instead, which can
     be the same words, and says so in its log."""
-    lines = log("app-2").splitlines()
-    finals = [line for line in lines if line.startswith("trace final ")]
-    bad = [line for line in finals if "-> Ok(" not in line]
-    bad += [line for line in lines if line.startswith("taptoyap: engine: ")]
-    if bad or not finals:
+    lines = log([name for name in procs if name.startswith("app")][-1]).splitlines()
+    bad = [line for line in lines if line.startswith("taptoyap: engine: ")]
+    if bad or not any(line.startswith("taptoyap: a yap ended after ") for line in lines):
         raise Red(f"the final reading failed: {bad or 'the log has none'}")
 
 
-def landed(field, other, before, since, within):
-    """The yap's words are in `field`, right and once, and nowhere else; how long after `since`
-    they came. `before` is what the two fields held."""
+def landed(field, before, since, within):
+    """The yap's words are in `field`, right and once, and in no other window; how long after `since`
+    they came. `before` is what the windows held."""
 
     def came():
-        if other.text() != before[1]:
-            raise Red(f"the words went into {other.name}, the yap began in {field.name}")
-        return field.text() != before[0]
+        now = texts()
+        if other := [name for name in now if name != field.name and now[name] != before[name]]:
+            raise Red(f"the words went into {other[0]}, the yap began in {field.name}")
+        return now[field.name] != before[field.name]
 
     wait(f"the words reach {field.name}", came, within)
-    at = next(at for at, text in field.changes() if len(text) > len(before[0]))
+    at = next(at for at, text in field.changes() if len(text) > len(before[field.name]))
     time.sleep(2)  # what comes twice comes by now
     came()
-    text = field.text()
-    new = text.removeprefix(before[0])
+    new = field.text().removeprefix(before[field.name])
     say(f"  {field.name} got {new!r}")
     if at < since:
         raise Red(f"the words came {since - at:.2f} s too early")
@@ -324,7 +415,7 @@ def landed(field, other, before, since, within):
         raise Red(f"{n} words are wrong: {new!r}")
     if (held := clipboard()) != new:
         raise Red(f"the clipboard does not hold the words: {held!r}")
-    say(f"  every word, once, not in {other.name}, and on the clipboard in place of what was there")
+    say("  every word, once, in no other window, and on the clipboard in place of what was there")
     return at - since
 
 
@@ -385,10 +476,6 @@ def calls_nobody(name):
     return count, sockets
 
 
-def both(a, b):
-    return a.text(), b.text()
-
-
 # The recording.
 
 
@@ -418,6 +505,32 @@ def recording():
     return record("speech.wav", pcm), (loud[-1] + frame) / RATE
 
 
+# The microphone: what is played into `air` is what it hears. The app's clicks go to `speakers`.
+SOUND = """
+context.objects = [ { factory = adapter args = { factory.name = support.null-audio-sink node.name = speakers
+  media.class = Audio/Sink audio.position = [ FL FR ] priority.session = 1009 } } ]
+context.modules = [ { name = libpipewire-module-loopback args = { audio.position = [ MONO ]
+  capture.props = { node.name = air media.class = Audio/Sink priority.session = 1 }
+  playback.props = { node.name = microphone media.class = Audio/Source priority.session = 2009 } } } ]
+"""
+
+
+def microphone(room):
+    """PipeWire with a microphone in a room that sounds like `room`, from here on."""
+    conf = RUN / "config/pipewire/pipewire.conf.d/microphone.conf"
+    conf.parent.mkdir(parents=True)
+    conf.write_text(SOUND)
+    # A bus for these two alone: the app has none here, so it has no tray either.
+    bus = {"DBUS_SESSION_BUS_ADDRESS": f"unix:path={RUN}/bus"}
+    start("bus", ["dbus-daemon", "--nofork", f"--config-file={os.environ['CHECK_BUS']}", f"--address=unix:path={RUN}/bus"])
+    wait("the session's bus", (RUN / "bus").exists, 10)
+    start("pipewire", ["pipewire"], **bus)
+    wait("PipeWire", (RUN / "pipewire-0").exists, 10)
+    start("wireplumber", ["wireplumber"], **bus)
+    wait("the microphone", lambda: '"microphone"' in run("pw-dump")[1], 20, every=0.5)
+    start("room", ["sh", "-c", f"while pw-play --target air {room}; do :; done"])
+
+
 # The walk.
 
 
@@ -425,7 +538,7 @@ def desk():
     config = RUN / "sway.conf"
     w, h = SCREEN
     config.write_text(
-        "xwayland disable\n"
+        "xwayland enable\n"
         f"output * mode --custom {w * 2}x{h * 2}@60Hz scale 2\n"  # twice the size, for the OCR
         "default_border none\n"
         "focus_follows_mouse no\n"
@@ -435,27 +548,30 @@ def desk():
     wait("the compositor answers", lambda: sway("-t", "get_outputs"), 30)
     ENV["WAYLAND_DISPLAY"] = next(p.name for p in RUN.glob("wayland-*") if p.suffix != ".lock")
     # A desk without a keyboard gives no window the focus for keys, and the first paste key is lost.
-    # wtype counts its sleep in 32 bits of microseconds, so one long sleep would end early.
-    start("keyboard", ["wtype", *["-s", "2000000"] * 2, "-k", "Shift_L"])
+    person = Keyboard()
     keyboard = lambda: any(i["type"] == "keyboard" for i in sway("-t", "get_inputs") or [])
     wait("a keyboard on the desk", keyboard, 10)
-    return Field("letter"), Field("notes")
+    told = RUN / "display"
+    sway("exec", f"sh -c 'echo $DISPLAY > {told}'")
+    display = wait("the desk's X server", lambda: told.exists() and told.read_text().strip(), 20)
+    return person, Field("letter"), Field("notes", GDK_BACKEND="x11", DISPLAY=display), Terminal("terminal")
 
 
 def walk():
     clip, ends = recording()
     say(f"a recording of {ends:.2f} s to the end of its last word")
-    letter, notes = desk()
+    person, letter, notes, terminal = desk()
 
     configure()
     # A quiet room, -60 dBFS: digital silence is easier than any microphone makes it.
     noise = random.Random(1)
-    first = app("app", record("silence.wav", [noise.randint(-57, 57) for _ in range(2 * RATE)]))
+    microphone(record("room.wav", [noise.randint(-57, 57) for _ in range(60 * RATE)]))
+    first = app("app")
     wait("the app is ready", lambda: state() == "idle", 180)
 
     say("1. one tap, then a double tap with nothing said")
     letter.focus()
-    before = both(letter, notes)
+    before = texts()
     tap(1)
     time.sleep(1)
     if (now := state()) != "idle":
@@ -463,50 +579,75 @@ def walk():
     begin()
     end_by_quiet(0, FIRST_WORD)
     time.sleep(2)
-    if both(letter, notes) != before or clipboard() != COPIED:
-        raise Red(f"silence typed something: {both(letter, notes)!r}, the clipboard {clipboard()!r}")
+    if texts() != before or clipboard() != COPIED:
+        raise Red(f"silence typed something: {texts()!r}, the clipboard {clipboard()!r}")
     say("  one tap started nothing; silence typed nothing and left the clipboard alone")
 
-    say("2. a second start of the app, which takes over and does all that follows")
+    say("2. a double tap, the recording played to the microphone, a tap")
+    begin()
+    code, _, err = run("pw-play", "--target", "air", clip)
+    if code:
+        raise Red(f"the check could not play the recording: {err.strip()}")
+    done = time.monotonic()
+    time.sleep(0.5)  # the last of it is on its way to the app
+    end_by_tap()
+    landed(letter, before, done, 150)
+
+    say("3. a second start of the app, which takes over and does all that follows")
     began = time.monotonic()
     second = app("app-2", clip)
     wait("the first app leaves", lambda: first.poll() is not None, 40)
     if first.returncode:
         raise Red(f"the first app ended with {first.returncode}")
+    if told := {"fellow", "americans", "country"} & set(words(log("app"))):
+        raise Red(f"what the app or its speech library printed holds words of the yap: {told}")
     wait("the second app is ready", lambda: state() == "idle", 180)
     chip = bool(glob.glob("/dev/dri/renderD*")) and "using the CPU" not in log("app-2")
     say(f"  the first left with 0, the second answers after {time.monotonic() - began:.1f} s")
+    say("  no word of the yap is in what the first and its speech library printed")
     say(f"  the model runs on {'a graphics chip' if chip else 'the CPU'}")
+    # The keyboard of the last paste took this desk's key map along, so this app has been told none.
+    foot = lambda: "as you make them" in popup().lower()  # the settings' last line
+    ask("settings")
+    wait("the settings open on a desk without a key map", foot, 10)
+    ask("settings toggle")
+    wait("the settings close", lambda: not foot(), 10)
+    say("  the settings opened before the desk had told the app a key map, and closed")
 
-    say("3. a double tap, the recording, a tap")
+    say("4. a double tap in a terminal, the recording in place of the microphone, a tap; Super is held down")
+    terminal.focus()
+    before = texts()
     begin()
     done = speech(ends)
     end_by_tap()
-    by_tap = landed(letter, notes, before, done, 150)
-    say(f"  {by_tap:.2f} s from the end of speech to the words in the field")
+    person.hold_super(True)
+    by_tap = landed(terminal, before, done, 150)
+    person.hold_super(False)
+    say(f"  {by_tap:.2f} s from the end of speech to the words in the terminal")
 
-    say("4. a double tap, the recording, quiet")
-    before = both(letter, notes)
+    say("5. a double tap in a program that speaks X11, the recording, quiet; Super is held down")
+    notes.focus()
+    before = texts()
     begin()
     done = speech(ends)
     end_by_quiet(ends)
-    by_quiet = landed(letter, notes, before, done, 150)
+    person.hold_super(True)
+    by_quiet = landed(notes, before, done, 150)
+    person.hold_super(False)
     say(f"  {by_quiet:.2f} s from the end of speech to the words, the quiet included")
 
-    say("5. the person goes to another window while the words come, and comes back")
+    say("6. the person goes to another window while the words come, and comes back")
     # Only a tap ends this one, so that a slow machine has the time to show words.
-    configure('[audio]\nquiet_end = "off"\n')
-    code, _, err = run(BIN, "reload")
-    if code:
-        raise Red(f"taptoyap reload failed: {err.strip()}")
-    before = both(letter, notes)
+    reconfigure('[audio]\nquiet_end = "off"\n')
+    letter.focus()
+    before = texts()
     begin()
     speech(ends)
     notes.focus()
     seen = []
 
     def shows(judge):
-        if both(letter, notes) != before:
+        if texts() != before:
             raise Red("the words were typed while the person was in another window")
         seen.append(popup())
         return judge(seen[-1])
@@ -519,9 +660,22 @@ def walk():
     say(f"  then it showed {seen[-1]!r}")
     back = time.monotonic()
     letter.focus()
-    landed(letter, notes, before, back, 5)
+    landed(letter, before, back, 5)
 
-    say("6. the app is told to quit")
+    say("7. the same with the small pop-up, and the person does not come back")
+    reconfigure('[audio]\nquiet_end = "off"\n[ui]\npopup = "minimal"\n')
+    before = texts()
+    begin()
+    speech(ends)
+    notes.focus()
+    end_by_tap()
+    wait("the pop-up says where the words are", lambda: shows(lambda t: "clipboard" in t.lower()), 150)
+    say(f"  the pop-up showed {seen[-1]!r}")
+    if n := wrong(held := clipboard()):
+        raise Red(f"{n} words are wrong on the clipboard: {held!r}")
+    copy_something_else()  # the app's `wl-copy` stays for as long as it has the words to give
+
+    say("8. the app is told to quit")
     if second.pid not in of_the_app():
         raise Red("the check cannot see the app's processes, so it could not see one left behind")
     second.send_signal(signal.SIGTERM)
@@ -539,7 +693,8 @@ def walk():
         raise Red(f"slow: tap {by_tap:.2f} s, quiet {by_quiet:.2f} s; {WAIT_AT_MOST:g} s is the most")
     return (
         (f"engine={ENGINE} " if ENGINE else "")
-        + f"tap={by_tap:.2f}s quiet={by_quiet:.2f}s words={len(words(SAID))} of {len(words(SAID))}, three times, "
+        + f"tap={by_tap:.2f}s quiet={by_quiet:.2f}s words={len(words(SAID))} of {len(words(SAID))}, four times, "
+        + "on Wayland, in a terminal and on X11, "
         + ("chip=yes" if chip else "chip=no (the model runs on the CPU: words judged, speed not)")
     )
 
@@ -564,9 +719,8 @@ def log(name):
 
 def explain():
     """All a reader needs who has only this output."""
-    for name in ("letter", "notes"):
-        path = OUT / f"{name}.text"
-        say(f"the field {name}, each change: {path.read_text() if path.exists() else '(never opened)'}")
+    for field in fields:
+        say(f"the window {field.name}, each change: {[text for _, text in field.changes()]}")
     if "WAYLAND_DISPLAY" in ENV:
         say(f"the pop-up's part of the screen reads: {popup()!r}")
         say(f"the screen reads: {screen('screen', (0, 0, *SCREEN))!r}")

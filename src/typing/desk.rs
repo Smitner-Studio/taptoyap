@@ -1,22 +1,21 @@
 //! The real desk: Hyprland, Sway, niri or KWin for the focused window, `wl-copy` for the clipboard when this
-//! process cannot serve it, `wtype` for the paste key (Wayland's virtual-keyboard protocol) or, where
-//! the compositor has none, the remote-input portal (`portal`). The commands run
+//! process cannot serve it, a keyboard of our own for the paste key (`keys`) or, where
+//! the compositor takes none, the remote-input portal (`portal`). The commands run
 //! with a deadline, so a frozen compositor or clipboard owner cannot hold a yap. They
 //! come from the package's wrapper (`flake.nix`); a missing one is an error naming it.
 
 use super::portal::{self, Key, Portal};
-use super::{Desk, Window, kwin, serve};
+use super::{Desk, Window, keys, kwin, serve};
+use crate::program::{DEADLINE, run};
 use crate::{Error, Result};
 use serde_json::Value;
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// A bound for a pop-up that hangs, not for a busy machine.
 const POPUP_CLOSES: Duration = Duration::from_secs(10);
-const DEADLINE: Duration = Duration::from_secs(2);
 /// A new offer waits until nobody has read it for this long (a clipboard history's reads), but no
 /// longer than `OFFER_MAX`: that is the most a paste is held back.
 const OFFER_QUIET: Duration = Duration::from_millis(80);
@@ -27,7 +26,7 @@ pub(super) const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
 
 /// The desk of the running session. `reads` counts the reads of the text last offered, while
 /// that offer is ours (see `serve`). `portal` is there when the compositor has no virtual
-/// keyboard: the paste key goes through it, not through `wtype`.
+/// keyboard: the paste key goes through it, not through our own.
 pub struct WaylandDesk {
     reads: Option<Arc<AtomicU32>>,
     portal: Option<Portal>,
@@ -48,71 +47,7 @@ fn needs_portal(globals: crate::wl::Globals) -> bool {
 }
 
 fn kde() -> bool {
-    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| kwin::is_kde(&d))
-}
-
-struct Ran {
-    ok: bool,
-    stdout: Vec<u8>,
-    stderr: String,
-}
-
-/// Run `cmd` with `stdin`, within the deadline. `capture` keeps stdout and stderr; without it
-/// both are discarded (`wl-copy` leaves a server holding the pipes open).
-fn run(cmd: &mut Command, stdin: Option<&[u8]>, capture: bool) -> Result<Ran> {
-    let name = cmd.get_program().to_string_lossy().into_owned();
-    let pipe = || {
-        if capture {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        }
-    };
-    let mut child = cmd
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(pipe())
-        .stderr(pipe())
-        .spawn()
-        .map_err(|e| Error::new(format!("{name}: {e}")))?;
-    if let (Some(data), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        let data = data.to_vec();
-        std::thread::spawn(move || {
-            let _ = pipe.write_all(&data);
-        });
-    }
-    let reader = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            buf
-        })
-    };
-    let out = reader(child.stdout.take().map(|p| Box::new(p) as _));
-    let err = reader(child.stderr.take().map(|p| Box::new(p) as _));
-    let end = Instant::now() + DEADLINE;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Error::new(format!("{name}: no answer within 2 s")));
-            }
-            Err(e) => return Err(Error::new(format!("{name}: {e}"))),
-        }
-    };
-    Ok(Ran {
-        ok: status.success(),
-        stdout: out.join().unwrap_or_default(),
-        stderr: String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned(),
-    })
+    crate::wl::desktop() == Some(crate::wl::Desktop::Kde)
 }
 
 /// The focused window from `hyprctl -j activewindow`: `{}` when none.
@@ -132,9 +67,12 @@ fn parse_hyprland(json: &str) -> Option<Window> {
     })
 }
 
+/// What the Lua below fails with when another window has the focus by then.
+const MOVED: &str = "focus-moved";
+
 /// A key chord (`mods` as Hyprland names them, `key` a key name) as one Lua expression for
 /// `hyprctl dispatch`: Hyprland checks the focused window and sends the chord in one evaluation,
-/// straight to the window by stable id, so no wtype keymap is involved and a focus change in
+/// straight to the window by stable id, so no key map is involved and a focus change in
 /// between sends nothing (the reply then carries the error instead of `ok`). `None` unless `id`
 /// is a Hyprland stable id (hex), so nothing else ever reaches the Lua; `mods` and `key` are this
 /// file's own literals.
@@ -143,27 +81,31 @@ fn hypr_chord(mods: &str, key: &str, id: &str) -> Option<String> {
     hex.then(|| {
         format!(
             "(function() local w = hl.get_active_window(); \
-             if not w or w.stable_id ~= \"{id}\" then error(\"focus-moved\") end; \
+             if not w or w.stable_id ~= \"{id}\" then error(\"{MOVED}\") end; \
              return hl.dsp.send_shortcut({{ mods = \"{mods}\", key = \"{key}\", window = \"stableid:{id}\" }}) end)()"
         )
     })
 }
 
 /// Send the chord on Hyprland when `window` is a stable id there; `None` means it was not sent
-/// this way (another compositor, or no id) and the caller types it with wtype.
+/// this way (another compositor, no id, or a Hyprland without Lua) and the caller presses it itself.
 fn hypr_send(mods: &str, key: &str, window: Option<&str>) -> Option<Result<()>> {
     std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
     let lua = window.and_then(|id| hypr_chord(mods, key, id))?;
-    Some(
-        run(Command::new("hyprctl").args(["dispatch", &lua]), None, true).and_then(|ran| {
-            let reply = String::from_utf8_lossy(&ran.stdout);
-            if reply.trim() == "ok" {
-                Ok(())
-            } else {
-                Err(Error::new(format!("hyprctl: {}", reply.trim())))
-            }
-        }),
-    )
+    match run(Command::new("hyprctl").args(["dispatch", &lua]), None, true) {
+        Ok(ran) => hypr_answered(&String::from_utf8_lossy(&ran.stdout)),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// What `hyprctl` answered to the chord. `None` is a refusal of the Lua itself: a Hyprland with a hyprland.conf takes
+/// it for the name of a dispatcher and sends nothing.
+fn hypr_answered(answer: &str) -> Option<Result<()>> {
+    match answer.trim() {
+        "ok" => Some(Ok(())),
+        moved if moved.contains(MOVED) => Some(Err(Error::new(format!("hyprctl: {moved}")))),
+        _ => None,
+    }
 }
 
 /// The focused window from `swaymsg -t get_tree`: the leaf with `focused: true`.
@@ -277,36 +219,34 @@ impl Desk for WaylandDesk {
         self.reads.as_ref().map(|r| r.load(Ordering::SeqCst))
     }
 
-    fn refused(&self) -> Option<&'static str> {
-        self.portal.as_ref().and_then(Portal::why)
-    }
-
     fn paste(&mut self, shift: bool, window: Option<&str>) -> Result<()> {
         let mods = if shift { "CTRL SHIFT" } else { "CTRL" };
         if let Some(sent) = hypr_send(mods, "V", window) {
             return sent;
         }
-        if let Some(portal) = &mut self.portal {
-            let mods: &[Key] = if shift {
-                &[Key::Ctrl, Key::Shift]
-            } else {
-                &[Key::Ctrl]
-            };
-            return portal.send(&portal::chord(mods, Key::V));
+        let mods: &[Key] = if shift {
+            &[Key::Ctrl, Key::Shift]
+        } else {
+            &[Key::Ctrl]
+        };
+        // No Enter, here or after: in a terminal it would run what was heard before the person has read it.
+        let chord = portal::chord(mods, Key::V);
+        match &mut self.portal {
+            Some(portal) => portal.send(&chord),
+            None => keys::press(&chord),
         }
-        wtype(Command::new("wtype").args(paste_keys(shift)))
     }
 }
 
 /// Copy by `wl_copy`, which is given its options and says whether the words were taken. The mark
 /// `--sensitive` came with wl-clipboard 2.3.0; an older one, such as Ubuntu 26.04's, ends with an
 /// error on it and copies nothing. Then the words go without it: a history that may keep them is
-/// better than a yap that is never typed.
+/// better than a yap that is never typed. One that is missing or does not answer is not asked again.
 fn copy(sensitive: bool, mut wl_copy: impl FnMut(&[&str]) -> Result<bool>) -> Result<()> {
-    if (sensitive && matches!(wl_copy(&["--sensitive"]), Ok(true))) || wl_copy(&[])? {
+    if (sensitive && wl_copy(&["--sensitive"])?) || wl_copy(&[])? {
         Ok(())
     } else {
-        Err(Error::new("wl-copy failed"))
+        Err(Error::new("wl-copy failed").say("wl-copy failed"))
     }
 }
 
@@ -331,27 +271,6 @@ fn settled(
     last
 }
 
-/// Ctrl+V or Ctrl+Shift+V as `wtype` takes it. No Enter, here or after: in a terminal it would run
-/// what was heard before the person has read it.
-fn paste_keys(shift: bool) -> &'static [&'static str] {
-    if shift {
-        &[
-            "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl",
-        ]
-    } else {
-        &["-M", "ctrl", "-k", "v", "-m", "ctrl"]
-    }
-}
-
-fn wtype(cmd: &mut Command) -> Result<()> {
-    let ran = run(cmd, None, true)?;
-    if ran.ok {
-        Ok(())
-    } else {
-        Err(Error::new(format!("wtype: {}", ran.stderr.trim())))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::wl::Globals;
@@ -372,6 +291,17 @@ mod tests {
             assert_eq!(seen, asked);
         }
         assert!(super::copy(true, |_| Ok(false)).is_err());
+    }
+
+    #[test]
+    fn a_wl_copy_that_never_answers_is_asked_once() {
+        let mut asked = 0;
+        let copied = super::copy(true, |_| {
+            asked += 1;
+            Err(crate::Error::new("wl-copy: no answer within 2 s"))
+        });
+        assert!(copied.is_err());
+        assert_eq!(asked, 1);
     }
 
     #[test]
@@ -437,18 +367,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_paste_presses_v_once_and_nothing_else_so_never_enter() {
-        for (shift, mods) in [(false, vec!["ctrl"]), (true, vec!["ctrl", "shift"])] {
-            let keys = paste_keys(shift).chunks(2).collect::<Vec<_>>();
-            let all = |flag| keys.iter().filter(move |k| k[0] == flag).map(|k| k[1]);
-            assert_eq!(all("-k").collect::<Vec<_>>(), ["v"]);
-            assert_eq!(all("-M").collect::<Vec<_>>(), mods);
-            assert_eq!(all("-m").rev().collect::<Vec<_>>(), mods, "all let go");
-            assert_eq!(keys.len(), 1 + 2 * mods.len());
-        }
-    }
-
-    #[test]
     fn the_hyprland_chord_names_its_window_and_refuses_odd_ids() {
         let lua = hypr_chord("CTRL SHIFT", "V", "1f3a").unwrap();
         assert!(lua.contains(r#"mods = "CTRL SHIFT", key = "V", window = "stableid:1f3a""#));
@@ -456,6 +374,15 @@ mod tests {
         for bad in ["", "0x55", r#"1"); os.exit() --"#, "12345678901234567"] {
             assert_eq!(hypr_chord("CTRL", "V", bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_hyprland_that_refuses_the_lua_gets_the_key_from_us_and_a_changed_window_gets_none() {
+        assert!(hypr_answered("ok\n").unwrap().is_ok());
+        assert!(hypr_answered("Invalid dispatcher").is_none());
+        let moved = hypr_answered("error: [string \"dispatch\"]:1: focus-moved");
+        assert!(moved.unwrap().is_err());
+        assert!(hypr_chord("CTRL", "V", "1f3a").unwrap().contains(MOVED));
     }
 
     #[test]

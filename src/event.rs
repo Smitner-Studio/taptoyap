@@ -45,10 +45,8 @@ pub enum Paste {
     Waiting(String),
     /// The wait is over: they landed.
     Landed,
-    /// They did not land and are on the clipboard.
-    Unpasted,
-    /// The same, because the desktop does not let this app type: the sentence says why.
-    Refused(&'static str),
+    /// They did not land: the sentence says why, and where they are.
+    Unpasted(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,7 +72,8 @@ pub enum Event {
     Failed(String),
     /// A yap is over in which nothing was said, as far as could be heard, whatever ended it but `Off`, with the
     /// sentence for it. Nothing has failed: what has is told as `Failed`, and this does not follow it; a yap of
-    /// two seconds or more in which no sound came at all is `Failed` too.
+    /// two seconds or more in which no sound came at all is `Failed` too. A press while the app is off is told in
+    /// the same calm way.
     Unheard(&'static str),
     /// What became of the ended yap's words (see `Paste`). Never carries the words.
     Paste(Paste),

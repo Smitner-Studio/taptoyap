@@ -1,7 +1,7 @@
 //! Where the pointer is and how large the focused monitor is, asked of Hyprland on its own socket:
 //! the Full pop-up's figure looks toward the pointer, and the settings panel fits the monitor.
 //! Nothing else is read, nothing is kept or logged, and without Hyprland or on any error there is
-//! no answer: the figure faces front and the panel keeps its full height.
+//! no answer: the figure faces front and the panel takes a height that fits a small screen.
 
 use super::full::HEIGHT;
 use super::popup::BOTTOM_MARGIN;

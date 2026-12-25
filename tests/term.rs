@@ -1,7 +1,7 @@
-//! `taptoyap run` told to stop mid-yap: the words are typed and stay on the clipboard (no old
-//! clipboard is put back) before it exits 0. The binary runs headless on the stub engine, with stand-ins for the clipboard and
-//! the virtual keyboard first on its PATH. On macOS a bare binary presses no paste key, so the words
-//! reach the clipboard alone, which is a pasteboard of the test's own.
+//! `taptoyap run` told to stop mid-yap: the words are on the clipboard (no old clipboard is put back) before it
+//! exits 0. The binary runs headless on the stub engine, with a stand-in for `wl-copy` first on its PATH. There is no
+//! compositor to take a paste key, and on macOS a bare binary presses none; the clipboard there is a pasteboard of
+//! the test's own.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -32,7 +32,7 @@ fn wait_exit(child: &mut Child) -> std::process::ExitStatus {
 }
 
 #[test]
-fn a_term_mid_yap_types_the_words_leaves_them_on_the_clipboard_and_exits_zero() {
+fn a_term_mid_yap_leaves_the_words_on_the_clipboard_and_exits_zero() {
     let root = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
     let dir = root.join(format!("taptoyap-term-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -57,7 +57,6 @@ fn a_term_mid_yap_types_the_words_leaves_them_on_the_clipboard_and_exits_zero() 
              *) cat > {clip_s}; echo \"set:$(cat {clip_s})\" >> {log_s};; esac"
         ),
     );
-    tool(&tools, "wtype", &format!("echo paste >> {log_s}"));
     let path = format!(
         "{}:{}",
         tools.display(),
@@ -73,6 +72,7 @@ fn a_term_mid_yap_types_the_words_leaves_them_on_the_clipboard_and_exits_zero() 
         .env("XDG_RUNTIME_DIR", &run)
         .env("XDG_CONFIG_HOME", &cfg)
         .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
         .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
         .env_remove("SWAYSOCK")
         .env_remove("TAPTOYAP_WAV")
@@ -142,17 +142,12 @@ fn take(name: &str) -> String {
     words.map(|w| w.to_string()).unwrap_or_default()
 }
 
-/// The words were copied, then pasted, and nothing was put back.
+/// The words were copied, and nothing was put back.
 #[cfg(target_os = "linux")]
 fn judge(dir: &Path, log: &Path) {
     let log = fs::read_to_string(log).unwrap();
     let lines: Vec<&str> = log.lines().collect();
-    assert!(lines[0].starts_with("set:word1 word2"), "{lines:?}");
-    assert!(lines.contains(&"paste"), "{lines:?}");
-    assert!(
-        !lines.contains(&"clear"),
-        "no old clipboard is put back: {lines:?}"
-    );
-    assert_eq!(lines.last(), Some(&"paste"), "{lines:?}");
+    let words = |l: &&str| l.starts_with("set:word1 word2");
+    assert!(!lines.is_empty() && lines.iter().all(words), "{lines:?}");
     let _ = fs::remove_dir_all(dir);
 }

@@ -36,7 +36,7 @@ impl Tidy {
             .unwrap_or_else(|| INSTRUCTION.into());
         if !cfg.words.is_empty() {
             instruction.push_str(&format!(
-                "\nStudio words: write these names and terms exactly as spelled here, even where the text spells \
+                "\nNames and terms: write them exactly as spelled here, even where the text spells \
                  them differently: {}.",
                 cfg.words
                     .iter()
@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn the_studio_words_reach_the_instruction() {
+    fn the_names_and_terms_reach_the_instruction() {
         let (url, seen) = serve(completion("stop", CLEAN), Duration::ZERO, Duration::ZERO);
         let mut cfg = config(&url, None);
         cfg.tidy.on = true;
@@ -166,7 +166,9 @@ mod tests {
         smitner.said = vec!["smit ner".into()];
         cfg.words = vec![words::Word::new("NixOS"), smitner];
         Tidy::new(&cfg).unwrap().run(SAID).unwrap();
-        assert!(text(&seen.join().unwrap()).contains("NixOS, Smitner (sounds like: smit ner)"));
+        let told = text(&seen.join().unwrap());
+        assert!(told.contains("Names and terms: write them exactly as spelled here"));
+        assert!(told.contains("NixOS, Smitner (sounds like: smit ner)"));
     }
 
     #[test]

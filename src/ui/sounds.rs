@@ -163,7 +163,8 @@ mod tests {
         assert_eq!(cue_for(&Event::State(State::Finishing)), Some(Cue::Done));
         assert_eq!(cue_for(&Event::Error("x".into())), Some(Cue::Problem));
         // A paste that did not land is told once as an error (the cue), once to the pop-up (no cue).
-        assert_eq!(cue_for(&Event::Paste(crate::event::Paste::Unpasted)), None);
+        let unpasted = crate::event::Paste::Unpasted(String::new());
+        assert_eq!(cue_for(&Event::Paste(unpasted)), None);
         // Not the trigger: the state only becomes listening, and the click waits for sound.
         assert_eq!(cue_for(&Event::State(State::Listening)), None);
         assert_eq!(cue_for(&Event::State(State::Idle)), None);

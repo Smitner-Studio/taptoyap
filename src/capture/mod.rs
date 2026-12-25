@@ -16,15 +16,14 @@ pub use crate::macos::microphone::{Microphone, sources};
 #[cfg(target_os = "linux")]
 pub use pipewire::{Microphone, sources};
 
-use crate::config::{Config, EngineKind};
+use crate::config::Config;
 use crate::core::AudioTx;
 use crate::{Error, Result};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-
-pub const SAMPLE_RATE: u32 = 16_000;
+pub use taptoyap_ears::{SAMPLE_RATE, length};
 
 /// One chunk is 20 ms: short enough that the first word is not held back, long enough that the
 /// core is not flooded.
@@ -43,9 +42,11 @@ pub fn default_capture(cfg: &Config) -> Result<Box<dyn Capture>> {
     if let Some(path) = crate::debug_var("TAPTOYAP_WAV") {
         return Ok(Box::new(WavCapture::open(Path::new(&path))?));
     }
-    if cfg.engine.name == EngineKind::Stub {
+    if cfg.canned() {
         return Ok(Box::new(StubCapture::default()));
     }
+    #[cfg(target_os = "linux")]
+    pipewire::ask();
     Ok(Box::new(Microphone {
         source: cfg.audio.source.clone(),
     }))
@@ -137,10 +138,10 @@ pub fn wav(rate: u32, pcm: &[i16]) -> Vec<u8> {
 
 /// 16 kHz mono WAV, 16-bit integer or 32-bit float, to f32. Anything else is refused with the
 /// command that converts it.
-fn parse_wav(b: &[u8]) -> std::result::Result<Vec<f32>, String> {
+pub fn parse_wav(b: &[u8]) -> std::result::Result<Vec<f32>, String> {
     const HOW: &str = "need 16 kHz mono (ffmpeg -i in -ar 16000 -ac 1 out.wav)";
     if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
-        return Err("not a WAV file".into());
+        return Err(format!("not a WAV file; {HOW}"));
     }
     let le16 = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
     let le32 = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);

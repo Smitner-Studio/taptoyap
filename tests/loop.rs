@@ -1,6 +1,7 @@
 //! The loop end to end with the stub engine and stub capture: toggle and status over a real
 //! socket, auto-end on quiet, off and on, reload, the yap's text reaching the sink once.
 
+use std::ops::Range;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,7 +13,7 @@ use taptoyap::config::Config;
 use taptoyap::control::{self, Command, Reply};
 use taptoyap::core::{self, Handle, Parts};
 use taptoyap::event::{Bus, Event, State};
-use taptoyap::transcribe::{Engine, StubEngine};
+use taptoyap::transcribe::{Engine, Said, StubEngine};
 use taptoyap::typing::Sink;
 
 #[derive(Clone, Default)]
@@ -212,6 +213,84 @@ fn a_verb_run_in_a_terminal_still_prints_the_reply() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_on_an_x11_desktop_and_a_key_with_no_app_running_say_why_they_end() {
+    let dir = std::env::temp_dir().join(format!("taptoyap-x11-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (verb, why) in [
+        ("run", "needs Wayland"),
+        ("open", "needs Wayland"),
+        ("toggle", "is not running"),
+    ] {
+        // No session bus: the notification goes nowhere, and never to the desk of whoever runs this.
+        let mut start = std::process::Command::new(env!("CARGO_BIN_EXE_taptoyap"))
+            .arg(verb)
+            .env("DISPLAY", ":7")
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_CONFIG_HOME", &dir)
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(!ends_in_time(&mut start).success(), "{verb}");
+        let mut said = String::new();
+        std::io::Read::read_to_string(&mut start.stderr.take().unwrap(), &mut said).unwrap();
+        assert!(said.contains(why), "{verb}: {said}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `taptoyap read` on the stub engine, with `clip` on its stdin and no instance to ask.
+fn read(clip: &[u8]) -> std::process::Output {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("taptoyap-read-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(dir.join("taptoyap")).unwrap();
+    std::fs::write(dir.join("taptoyap/config.toml"), text("")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_taptoyap"))
+        .arg("read")
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(clip).unwrap();
+    let out = child.wait_with_output().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    out
+}
+
+#[test]
+fn read_writes_the_words_of_a_recording_with_no_app_running() {
+    let clip = |rate, chunks: &[Vec<Vec<f32>>]| {
+        let samples = chunks.concat().concat();
+        let pcm: Vec<i16> = samples.iter().map(|s| (s * 32767.0) as i16).collect();
+        taptoyap::capture::wav(rate, &pcm)
+    };
+    let out = read(&clip(16_000, &[room(400), voice(1000), room(800)]));
+    assert!(out.status.success(), "{out:?}");
+    let words = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        words.starts_with("word1 word2 ") && words.ends_with('\n'),
+        "{words}"
+    );
+    // Nobody speaks: no words, and that is no failure.
+    let out = read(&clip(16_000, &[room(2000)]));
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    for wrong in [clip(44_100, &[voice(1000)]), b"an mp3".to_vec()] {
+        let out = read(&wrong);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(said.contains("16 kHz mono"), "{said}");
+    }
+}
+
 #[test]
 fn a_second_instance_in_one_process_is_refused() {
     let path = temp_socket("twice");
@@ -258,7 +337,7 @@ fn the_newest_instance_replaces_the_one_running() {
 
 #[test]
 fn quiet_ends_the_yap() {
-    let (handle, events, sink, _) = start(&text("[audio]\nquiet_end = 0.5\n"), 3);
+    let (handle, events, sink, _) = start(&text("[audio]\nquiet_end = 0.5\n"), 6);
     assert_eq!(state_of(handle.toggle()), State::Listening);
     wait_for(&events, |e| *e == Event::State(State::Listening));
     wait_for(&events, |e| *e == Event::State(State::Idle));
@@ -300,11 +379,19 @@ fn the_launcher_only_shows_the_settings_panel_and_the_tray_toggles_it() {
 }
 
 #[test]
-fn off_ignores_the_toggle_and_on_restores_it() {
+fn off_ignores_the_toggle_and_says_so_and_on_restores_it() {
     let (handle, events, _sink, _) = start(&text(""), 1000);
     assert_eq!(state_of(handle.send(Command::Off)), State::Off);
     assert_eq!(state_of(handle.toggle()), State::Off);
+    let off = |e: &Event| matches!(e, Event::Unheard(say) if say.contains("off"));
+    wait_for(&events, off);
+    // Two taps on Super can come by chance, and are told nothing.
+    for at in [1000, 1150] {
+        handle.send(Command::TapDown(at));
+        handle.send(Command::TapUp(at + 50));
+    }
     assert_eq!(state_of(handle.send(Command::On)), State::Idle);
+    assert!(!events.try_iter().any(|e| off(&e)));
     assert_eq!(state_of(handle.toggle()), State::Listening);
     // Off during a yap ends it first.
     assert_eq!(state_of(handle.send(Command::Off)), State::Off);
@@ -329,39 +416,85 @@ fn the_tap_verbs_start_with_two_taps_and_end_with_one() {
 
 /// Keeps the core busy at the end of a yap, as a long final reading does, until it is let go.
 struct Busy {
-    ending: Sender<()>,
+    ending: Sender<String>,
     go: Receiver<()>,
 }
 
 impl Sink for Busy {
-    fn end(&mut self, _: &str) {
-        let _ = self.ending.send(());
+    fn end(&mut self, text: &str) {
+        let _ = self.ending.send(text.into());
         let _ = self.go.recv();
     }
 }
 
-#[test]
-fn a_whole_yap_that_queued_behind_a_busy_core_does_not_stay_open() {
+/// A core that is busy at the end of each yap: its text arrives when that begins, and it lasts until the sender is dropped.
+fn busy(quiet_end: &str, loud: usize) -> (Handle, Receiver<Event>, Receiver<String>, Sender<()>) {
     let ((ending, ended), (let_go, go)) = (channel(), channel());
-    let config = text("[audio]\nquiet_end = \"off\"");
+    let config = text(&format!("[audio]\nquiet_end = {quiet_end}"));
     let bus = Bus::new();
     let parts = Parts {
         config: Config::from_toml(&config).unwrap(),
         load: Box::new(move || Config::from_toml(&config)),
-        build: Box::new(|_| {
+        build: Box::new(move |_| {
             Ok((
                 Box::new(StubEngine),
                 Box::new(StubCapture {
                     chunk_ms: 100,
                     pace: Duration::from_millis(5),
-                    loud_chunks: 1000,
+                    loud_chunks: loud,
                 }),
             ))
         }),
         sink: Box::new(Busy { ending, go }),
     };
     let (handle, _join) = core::spawn(parts, bus.clone()).unwrap();
-    let events = bus.subscribe();
+    (handle, bus.subscribe(), ended, let_go)
+}
+
+#[test]
+fn a_press_while_a_yap_is_read_is_for_that_one_if_it_ended_by_itself_and_else_for_the_next() {
+    let toggle = |handle: &Handle| handle.post(Command::Toggle);
+    let earbud = |handle: &Handle| handle.post(Command::Earbud);
+    let super_twice = |handle: &Handle| {
+        for at in [1000, 1150] {
+            handle.post(Command::TapDown(at));
+            handle.post(Command::TapUp(at + 50));
+        }
+    };
+    let presses: [fn(&Handle); 3] = [toggle, earbud, super_twice];
+    for press in presses {
+        let (handle, events, ended, let_go) = busy("0.5", 6);
+        handle.toggle();
+        let typed = ended.recv_timeout(CEILING).unwrap();
+        assert!(typed.starts_with("word1 word2 word3"), "{typed}");
+        press(&handle);
+        drop(let_go);
+        let reply = handle.status().to_string();
+        assert!(reply.starts_with("ok state=idle"), "{reply}");
+        let began = |e: &Event| *e == Event::State(State::Listening);
+        assert_eq!(events.try_iter().filter(began).count(), 1);
+        assert!(ended.try_recv().is_err(), "a second text");
+        // Once it is through, a press begins the next.
+        assert_eq!(state_of(handle.toggle()), State::Listening);
+    }
+    for press in presses {
+        let (handle, events, ended, let_go) = busy("\"off\"", 1000);
+        handle.toggle();
+        wait_for(&events, |e| matches!(e, Event::Words(_)));
+        std::thread::sleep(core::GESTURE);
+        handle.post(Command::Toggle);
+        ended.recv_timeout(CEILING).unwrap();
+        // Sooner than that it is one tap of an earbud, told once more.
+        std::thread::sleep(core::GESTURE);
+        press(&handle);
+        drop(let_go);
+        assert_eq!(state_of(handle.status()), State::Listening);
+    }
+}
+
+#[test]
+fn a_whole_yap_that_queued_behind_a_busy_core_does_not_stay_open() {
+    let (handle, events, ended, let_go) = busy("\"off\"", 1000);
     handle.toggle();
     wait_for(&events, |e| matches!(e, Event::Words(_)));
     std::thread::sleep(core::GESTURE);
@@ -481,13 +614,23 @@ fn scripted(
     chunks: Vec<Vec<f32>>,
     go_on: bool,
 ) -> (Handle, Receiver<Event>, Collect) {
+    scripted_with("", engine, chunks, go_on)
+}
+
+/// The same with these lines in the config.
+fn scripted_with(
+    extra: &'static str,
+    engine: impl Fn(usize) -> Box<dyn Engine> + Send + 'static,
+    chunks: Vec<Vec<f32>>,
+    go_on: bool,
+) -> (Handle, Receiver<Event>, Collect) {
     let bus = Bus::new();
     let sink = Collect::default();
     let built = AtomicUsize::new(0);
     let (handle, _join) = core::spawn(
         Parts {
-            config: Config::from_toml(&text("")).unwrap(),
-            load: Box::new(|| Config::from_toml(&text(""))),
+            config: Config::from_toml(&text(extra)).unwrap(),
+            load: Box::new(move || Config::from_toml(&text(extra))),
             build: Box::new(move |_| {
                 let engine = engine(built.fetch_add(1, Ordering::Relaxed));
                 let chunks = chunks.clone();
@@ -551,6 +694,27 @@ fn a_yap_that_ends_by_itself_without_words_says_so_too() {
     assert!(!wrong);
     assert_eq!(state_of(handle.status()), State::Idle);
     assert!(sink.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_forgotten_yap_with_the_quiet_end_off_ends_once_and_types_what_was_said() {
+    let off = "[audio]\nquiet_end = \"off\"";
+    // Then ten seconds of an empty room at a time.
+    let said = [room(300), voice(1500)].concat().concat();
+    let sound = [said, room(10_000).concat()];
+    let (handle, events, sink) = scripted_with(off, |_| Box::new(StubEngine), sound.into(), true);
+    assert_eq!(state_of(handle.toggle()), State::Listening);
+    let mut heard = Duration::ZERO;
+    wait_for(&events, |e| {
+        if let Event::Elapsed(t) = e {
+            heard = *t;
+        }
+        *e == Event::State(State::Finishing)
+    });
+    wait_for(&events, |e| *e == Event::State(State::Idle));
+    assert!((600..=615).contains(&heard.as_secs()), "{heard:?}");
+    assert_eq!(sink.0.lock().unwrap().len(), 1);
+    assert_eq!(state_of(handle.status()), State::Idle);
 }
 
 #[test]
@@ -818,7 +982,7 @@ fn a_reload_builds_the_engine_again_only_when_the_change_can_reach_it() {
 #[test]
 fn a_tidy_up_that_fails_keeps_the_words_as_heard() {
     let extra = "[tidy]\non = true\n[endpoint]\nurl = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n[audio]\nquiet_end = 0.5\n";
-    let (handle, events, sink, _) = start(&text(extra), 4);
+    let (handle, events, sink, _) = start(&text(extra), 8);
     assert_eq!(state_of(handle.toggle()), State::Listening);
     wait_for(
         &events,
@@ -853,7 +1017,7 @@ fn the_click_guard_is_not_speech_but_the_engine_still_hears_it() {
     // Clicks on (the default): the first 300 ms after the first sound are not judged as speech,
     // yet all of them are read. A room chunk, eight of tone and the tick's length kept after the
     // last of it (the pause that seals the phrase is cut) are 10 chunks of a tenth of a second,
-    // one word each. The quiet does not end the yap: its audio comes faster than the clock.
+    // a word to every two. The quiet does not end the yap: its audio comes faster than the clock.
     let long = "[engine]\nname = \"stub\"\n[audio]\nquiet_end = \"off\"\n";
     let (handle, events, sink, _) = start(long, 8);
     assert_eq!(state_of(handle.toggle()), State::Listening);
@@ -865,7 +1029,7 @@ fn the_click_guard_is_not_speech_but_the_engine_still_hears_it() {
     let typed = sink.0.lock().unwrap().clone();
     assert_eq!(typed.len(), 1, "{typed:?}");
     assert!(typed[0].starts_with("<end:word1 "), "{typed:?}");
-    assert!(typed[0].ends_with(" word10>"), "{typed:?}");
+    assert!(typed[0].ends_with(" word5>"), "{typed:?}");
 }
 
 /// Tone and room in 20 ms chunks, like the microphone's.
@@ -883,23 +1047,20 @@ fn voice(ms: usize) -> Vec<Vec<f32>> {
     chunks(ms, 0.14, 0.3)
 }
 
-/// Reads as the stub does, and asks to read the yap whole, as a server engine does.
+/// Reads a yap as the stub does, and hears none of it before it is over, as a server engine does.
 struct Whole;
 
 impl Engine for Whole {
     fn name(&self) -> &str {
         "whole"
     }
-    fn read(&mut self, audio: &[f32]) -> taptoyap::Result<String> {
-        StubEngine.read(audio)
-    }
-    fn whole_yap(&self) -> bool {
-        true
+    fn read(&mut self, piece: &[f32]) -> taptoyap::Result<String> {
+        StubEngine.read(piece)
     }
 }
 
 #[test]
-fn an_engine_that_reads_the_yap_whole_shows_no_preview_and_types_the_reading_once() {
+fn an_engine_that_hears_no_phrases_shows_no_preview_and_types_the_reading_once() {
     let chunks: Vec<Vec<f32>> = [room(300), voice(1000), room(800), voice(2000)].concat();
     let (handle, events, sink) = scripted(|_| Box::new(Whole), chunks, true);
     assert_eq!(state_of(handle.toggle()), State::Listening);
@@ -919,6 +1080,102 @@ fn an_engine_that_reads_the_yap_whole_shows_no_preview_and_types_the_reading_onc
     let typed = sink.0.lock().unwrap().clone();
     assert_eq!(typed.len(), 1, "{typed:?}");
     assert!(typed[0].starts_with("<end:word1 word2"), "{typed:?}");
+}
+
+/// Reads the yap in parts and calls a sound by how loud it is, in hundredths, or soft. Keeps the length of each read, and none for the
+/// moment it is told that the yap is over.
+struct Names(Arc<Mutex<Vec<Option<usize>>>>);
+
+impl Engine for Names {
+    fn name(&self) -> &str {
+        "names"
+    }
+    fn in_parts(&self) -> bool {
+        true
+    }
+    fn pieces(&self, sound: &[f32], _: &[Range<usize>]) -> Vec<Vec<f32>> {
+        self.0.lock().unwrap().push(None);
+        vec![sound.to_vec()]
+    }
+    fn read(&mut self, piece: &[f32]) -> taptoyap::Result<String> {
+        self.0.lock().unwrap().push(Some(piece.len()));
+        let (mut names, mut loudest) = (Vec::new(), 0.0f32);
+        for block in piece.chunks(320).chain([&[0.0][..]]) {
+            let peak = block.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+            if peak > 0.0015 {
+                loudest = loudest.max(peak);
+            } else if loudest > 0.0 {
+                names.push(if loudest < 0.05 {
+                    "soft".to_string()
+                } else {
+                    (loudest * 100.0).round().to_string()
+                });
+                loudest = 0.0;
+            }
+        }
+        Ok(names.join(" "))
+    }
+}
+
+/// What is typed of a yap of these sounds, and what `Names` kept.
+fn typed_of(sound: &[Vec<f32>]) -> (Vec<String>, Vec<Option<usize>>) {
+    let sound: Vec<Vec<f32>> = sound.chunks(5).map(|five| five.concat()).collect();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let log = reads.clone();
+    let engine = move |_: usize| -> Box<dyn Engine> { Box::new(Names(log.clone())) };
+    let (handle, events, sink) = scripted(engine, sound, true);
+    assert_eq!(state_of(handle.toggle()), State::Listening);
+    wait_for(&events, |e| *e == Event::State(State::Finishing));
+    wait_for(&events, |e| *e == Event::State(State::Idle));
+    let typed = sink.0.lock().unwrap().clone();
+    let reads = reads.lock().unwrap().clone();
+    (typed, reads)
+}
+
+#[test]
+fn a_last_word_too_soft_for_the_judge_is_read_after_35_s_without_a_pause() {
+    // 26 sounds of 1 s with 0.3 s between: the first pause of half a second is at 33.8 s.
+    let mut sound = room(300);
+    for name in 10..36 {
+        sound.extend(chunks(1000, name as f32 / 100.0, 0.3));
+        sound.extend(room(300));
+    }
+    sound.extend(room(1400));
+    sound.extend(chunks(400, 0.002, 0.3));
+    sound.extend(room(300));
+    let names: Vec<String> = (10..36).map(|name| name.to_string()).collect();
+    let (typed, _) = typed_of(&sound);
+    assert_eq!(typed, [format!("<end:{} soft>", names.join(" "))]);
+}
+
+#[test]
+fn a_yap_whose_last_part_was_over_before_its_end_is_read_once() {
+    // 11 sounds of 1 s with 0.8 s between: the pause after the last, at 19.3 s, ends the part, and then the yap.
+    let mut sound = room(300);
+    for name in 10..21 {
+        sound.extend(chunks(1000, name as f32 / 100.0, 0.3));
+        sound.extend(room(800));
+    }
+    let names: Vec<String> = (10..21).map(|name| name.to_string()).collect();
+    let (typed, reads) = typed_of(&sound);
+    assert_eq!(typed, [format!("<end:{}>", names.join(" "))]);
+    assert_eq!(reads.iter().flatten().count(), 1, "{reads:?}");
+}
+
+#[test]
+fn a_long_yap_is_read_in_parts_while_it_goes_on_and_each_word_is_typed_once() {
+    // 30 sounds of 1 s, each louder than the one before, with 0.8 s between: 54 s.
+    let mut sound = room(300);
+    for name in 10..40 {
+        sound.extend(chunks(1000, name as f32 / 100.0, 0.3));
+        sound.extend(room(800));
+    }
+    let names: Vec<String> = (10..40).map(|name| name.to_string()).collect();
+    let (typed, reads) = typed_of(&sound);
+    assert_eq!(typed, [format!("<end:{}>", names.join(" "))]);
+    let over = reads.iter().position(Option::is_none).unwrap();
+    assert_eq!((over, reads.len()), (2, 4), "two parts, then the end");
+    assert!(reads.iter().flatten().all(|len| *len < 25 * 16_000));
 }
 
 #[test]
@@ -960,11 +1217,8 @@ struct Breaks {
     fault: Fault,
 }
 
-impl Engine for Breaks {
-    fn name(&self) -> &str {
-        "breaks"
-    }
-    fn read(&mut self, audio: &[f32]) -> taptoyap::Result<String> {
+impl Breaks {
+    fn fail(&self) -> taptoyap::Result<()> {
         if self.broken.load(Ordering::Relaxed) {
             match self.fault {
                 Fault::Dies => panic!("the model is gone"),
@@ -974,7 +1228,21 @@ impl Engine for Breaks {
                 Fault::Fails => return Err(taptoyap::Error::new("out of memory")),
             }
         }
-        StubEngine.read(audio)
+        Ok(())
+    }
+}
+
+impl Engine for Breaks {
+    fn name(&self) -> &str {
+        "breaks"
+    }
+    fn read(&mut self, piece: &[f32]) -> taptoyap::Result<String> {
+        self.fail()?;
+        StubEngine.read(piece)
+    }
+    fn hear(&mut self, phrase: &[f32]) -> taptoyap::Result<Said> {
+        self.fail()?;
+        StubEngine.hear(phrase)
     }
 }
 

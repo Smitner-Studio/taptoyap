@@ -6,7 +6,7 @@
 //! settings window) writes a temp file in the same directory and renames it over, so a reader
 //! never sees half a file. The API key is never in this file: `endpoint`
 //! names a file path (`key_file`), read on every call: an environment variable would reach every
-//! child process (wl-copy, wtype, hyprctl).
+//! child process (wl-copy, hyprctl).
 
 use crate::words::{self, Word};
 use crate::{Error, Result};
@@ -79,7 +79,8 @@ pub struct AudioConfig {
     /// Name of the capture source; unset is the default source.
     pub source: Option<String>,
     /// A yap ends after this many seconds without words: `quiet_end = 3` (the default), or
-    /// `quiet_end = "off"` so only a tap stops it. Before the first words it waits at least ten.
+    /// `quiet_end = "off"` so a tap stops it. Before the first words it waits at least ten. A forgotten yap ends all the
+    /// same: after ten minutes without words if this is off, and after an hour in all.
     pub quiet_end: QuietEnd,
 }
 
@@ -348,6 +349,11 @@ impl Config {
             let _ = std::fs::remove_file(&tmp);
             io(e)
         })
+    }
+
+    /// Whether the words are canned ones, for tests and development; so is the sound then.
+    pub fn canned(&self) -> bool {
+        self.engine.name == EngineKind::Stub
     }
 
     /// Where a yap's sound goes when a server reads it: the server's name or address, without the

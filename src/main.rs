@@ -1,20 +1,22 @@
-//! `taptoyap run | open | toggle | status | on | off | reload | settings | tap down|up | listen | words`.
+//! `taptoyap run | open | toggle | status | on | off | reload | settings | tap down|up | listen | read | words`.
 //! Exit codes: 0 done, 1 failed, 2 usage.
 
-use std::io::Read;
-use std::os::fd::IntoRawFd;
-use std::process::ExitCode;
+use std::io::{Read, Write};
+use std::os::fd::{IntoRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::process::{ExitCode, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use taptoyap::config::{self, Config};
 use taptoyap::control::{self, Command, Reply};
 use taptoyap::core::{self, Parts};
 use taptoyap::event::{Bus, Event, State};
+use taptoyap::phrase::Phrases;
 use taptoyap::typing::{Sink, StdoutSink, TypingSink};
 use taptoyap::ui::sounds;
 use taptoyap::words;
 use taptoyap::{Error, Result, capture, transcribe, trigger, ui};
 
-const USAGE: &str = "usage: taptoyap run | open | toggle | status | on | off | reload | settings | tap down|up | listen | words | --version";
+const USAGE: &str = "usage: taptoyap run | open | toggle | status | on | off | reload | settings | tap down|up | listen | read | words | --version";
 
 fn main() -> ExitCode {
     let arg = std::env::args().nth(1);
@@ -37,6 +39,7 @@ fn main() -> ExitCode {
             "the Mac app does not listen unseen; use a yap, or `cargo run -- listen` in a terminal",
         )),
         Some("listen") => listen(),
+        Some("read") if std::env::args().len() == 2 => read(),
         Some("open") => open(),
         Some("words") if std::env::args().len() == 2 => words(),
         Some(verb @ ("toggle" | "status" | "on" | "off" | "reload" | "settings")) => {
@@ -70,8 +73,9 @@ fn main() -> ExitCode {
             if arg.is_none() {
                 taptoyap::start_failed(&e);
             }
+            // A launcher and a login have no terminal to read this in.
             #[cfg(target_os = "linux")]
-            if arg.as_deref() == Some("run") {
+            if matches!(arg.as_deref(), Some("run" | "open")) {
                 taptoyap::start_failed(&e);
             }
             ExitCode::FAILURE
@@ -89,9 +93,30 @@ fn parts(config: Config, sink: Box<dyn Sink>) -> Result<Parts> {
     })
 }
 
+/// What a start cannot do without, asked first: on X11 no window and no word would ever come, and a processor without
+/// AVX2 ends the program at the first call of a speech library that is built for it.
+#[cfg(target_os = "linux")]
+fn runs_here() -> Result<()> {
+    let has = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    if has("DISPLAY") && !has("WAYLAND_DISPLAY") {
+        let why = "This desktop runs on X11, and Tap to Yap needs Wayland";
+        return Err(Error::new(why));
+    }
+    #[cfg(target_arch = "x86_64")]
+    if option_env!("TRANSCRIBE_CMAKE_ARGS").is_some_and(|args| args.contains("AVX2=ON"))
+        && !std::arch::is_x86_feature_detected!("avx2")
+    {
+        let why = "This processor has no AVX2, which this build of Tap to Yap needs";
+        return Err(Error::new(why));
+    }
+    Ok(())
+}
+
 /// The long-running instance: core, control socket, triggers, UI. It holds the instance lock for
 /// its life and exits non-zero if the core thread ends.
 fn run() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    runs_here()?;
     let socket = control::socket_path()?;
     let _lock = control::lock(&socket)?;
     let bus = Bus::new();
@@ -218,6 +243,26 @@ fn listen() -> Result<()> {
     }
 }
 
+/// `taptoyap read`: a recording on stdin, its words on stdout, by the judge and the engine a yap has. No
+/// speech in it is no output. It needs no running app and opens no microphone and no window, so the Mac
+/// app has nothing to lend it.
+fn read() -> Result<()> {
+    let mut clip = Vec::new();
+    std::io::stdin().read_to_end(&mut clip)?;
+    let sound = capture::parse_wav(&clip).map_err(|e| Error::new(format!("stdin: {e}")))?;
+    let engine = transcribe::build(&Config::load(&config::path()?)?)?;
+    let mut phrases = Phrases::default();
+    phrases.push(&sound, false);
+    let reading = transcribe::Transcriber::new(engine).finish(sound, phrases.ended());
+    if !reading.text.is_empty() {
+        StdoutSink.end(&reading.text);
+    }
+    match reading.problem {
+        Some(p) => Err(Error::new(format!("engine: {p}"))),
+        None => Ok(()),
+    }
+}
+
 /// `taptoyap words`: where the words file is, how many words it holds and who reads them, the lines
 /// skipped, and how to teach it. Needs no running app, and no valid config: a config that will
 /// not load is said, and the words are still reported with the defaults beside them.
@@ -236,12 +281,21 @@ fn words() -> Result<()> {
     Ok(())
 }
 
+/// The journal as the log of a program that is started here, opened the way `sd_journal_stream_fd` does it.
+/// `None` where there is no journal. What GNOME starts at login has the same one.
+fn journal() -> Option<Stdio> {
+    let mut log = UnixStream::connect("/run/systemd/journal/stdout").ok()?;
+    // Its name, no unit, every line at level 6 (info), and no copy to syslog, the kernel or a console.
+    log.write_all(b"taptoyap\n\n6\n0\n0\n0\n0\n").ok()?;
+    Some(OwnedFd::from(log).into())
+}
+
 /// The launcher's verb (the desktop file's Exec): show the settings of a running instance, else
 /// start Tap to Yap the way a login does (the user service, when there is one) or on its own,
 /// detached from the launcher.
 fn open() -> Result<()> {
     use std::os::unix::process::CommandExt;
-    use std::process::{Command as Proc, Stdio};
+    use std::process::Command as Proc;
     const UNIT: &str = "taptoyap.service";
     let has_service = cfg!(target_os = "linux")
         && Proc::new("systemctl")
@@ -261,6 +315,8 @@ fn open() -> Result<()> {
                 .ok_or_else(|| Error::new(format!("systemctl --user start {UNIT} failed")))
         }
         _ => {
+            #[cfg(target_os = "linux")]
+            runs_here()?;
             // Through its link the Mac app is no app to macOS, which finds neither its models nor its permissions.
             let program = std::env::current_exe()?.canonicalize()?;
             let app = program.ancestors().nth(3);
@@ -273,7 +329,7 @@ fn open() -> Result<()> {
                 .arg("run")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(journal().unwrap_or_else(Stdio::null))
                 .process_group(0)
                 .spawn()?;
             Ok(())
@@ -287,6 +343,15 @@ fn open() -> Result<()> {
             control::Opened::Run => "started Tap to Yap",
         }
     );
+    // On a Mac the app's own welcome tells it.
+    #[cfg(target_os = "linux")]
+    if how != control::Opened::Settings {
+        let key = match taptoyap::wl::desktop() {
+            Some(_) => "press the key you gave `taptoyap toggle`",
+            None => "press the key you gave `taptoyap toggle`, double-tap Super if you bound that,",
+        };
+        eprintln!("Click where you want to write, {key} or tap your earbud, and talk.");
+    }
     Ok(())
 }
 
@@ -300,10 +365,18 @@ fn client(cmd: Command) -> Result<()> {
     match control::request(&path, cmd)? {
         Some(reply) => println!("{reply}"),
         None => {
-            return Err(Error::new(format!(
+            let why = format!(
                 "taptoyap is not running (nothing listens at {})",
                 path.display()
-            )));
+            );
+            let start = "Start it from your programs, or with `taptoyap open`";
+            let error = Error::new(why).say(start);
+            // A key has no terminal to read this in. What a running app could not do, it has told itself.
+            #[cfg(target_os = "linux")]
+            if cmd == Command::Toggle {
+                taptoyap::start_failed(&error);
+            }
+            return Err(error);
         }
     }
     Ok(())

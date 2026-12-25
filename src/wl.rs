@@ -1,7 +1,7 @@
 //! What the compositor offers, read once from the registry: the pop-up and the settings window are
 //! layer surfaces where there is layer-shell and ordinary windows where there is not (GNOME), and
-//! the paste key goes through `wtype` where there is a virtual keyboard and through the
-//! remote-input portal where there is not (GNOME, KDE).
+//! the paste key goes through a virtual keyboard of our own where the compositor takes one and through the
+//! remote-input portal where it does not (GNOME, KDE). And the desktop's name, for what no registry says.
 
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -43,7 +43,40 @@ impl Globals {
     }
 }
 
-struct Registry;
+/// A desktop that keeps Super alone for itself: no bind can hear a double tap of it, so a yap begins
+/// with a key the person gives `taptoyap toggle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Desktop {
+    Gnome,
+    Kde,
+}
+
+impl Desktop {
+    /// By `XDG_CURRENT_DESKTOP`, a list with `:` between (`ubuntu:GNOME`).
+    fn of(names: &str) -> Option<Desktop> {
+        names.split(':').find_map(|name| match name {
+            "GNOME" => Some(Desktop::Gnome),
+            "KDE" => Some(Desktop::Kde),
+            _ => None,
+        })
+    }
+
+    /// Where the person gives it.
+    pub fn shortcuts(self) -> &'static str {
+        match self {
+            Desktop::Gnome => "Settings, Keyboard, View and Customize Shortcuts, Custom Shortcuts",
+            Desktop::Kde => "System Settings, Keyboard, Shortcuts, Add New, Command or Script",
+        }
+    }
+}
+
+/// The desktop of this session, if it is one of those.
+pub fn desktop() -> Option<Desktop> {
+    Desktop::of(&std::env::var("XDG_CURRENT_DESKTOP").ok()?)
+}
+
+/// Finds what the compositor offers and listens to none of it.
+pub(crate) struct Registry;
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Registry {
     fn event(
@@ -75,6 +108,19 @@ pub fn globals() -> Globals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gnome_and_plasma_are_known_by_name_and_no_other_desktop_is() {
+        for names in ["GNOME", "ubuntu:GNOME", "pop:GNOME"] {
+            assert_eq!(Desktop::of(names), Some(Desktop::Gnome), "{names}");
+        }
+        for names in ["KDE", "X-Custom:KDE"] {
+            assert_eq!(Desktop::of(names), Some(Desktop::Kde), "{names}");
+        }
+        for names in ["Hyprland", "sway", "niri", ""] {
+            assert_eq!(Desktop::of(names), None, "{names}");
+        }
+    }
 
     /// The interfaces each desktop's registry held when measured (headless, one run each); only the
     /// ones the choice reads are listed beside a few that it must ignore.

@@ -6,19 +6,20 @@
 
 **Do you have thoughts? Good. You are our customer.**
 
-Tap an earbud once. Yap. It types, wherever your cursor is, on your own computer. Nothing leaves
-it unless you say where.
+Tap an earbud once. Yap. It types, wherever your cursor is. Your voice stays on your computer, unless
+you set up a server of your own.
 
 ## Say the thing. It types the thing.
 
 1. **Tap.** One earbud, once (on a Mac, switch that on first). Or double-tap Super on Linux,
-   Command on a Mac.
+   Command on a Mac; on GNOME and KDE Plasma press a key you pick.
 2. **Yap.** A yap is one go of talking. Go in circles.
 3. **Any app.** Wherever the cursor was when you began. Switch away, and the words wait ten seconds for you
-   to come back; then they are on the clipboard.
+   to come back; then they are on the clipboard, until your next yap takes their place.
 
 Tap again, or go quiet for three seconds, and it types the lot. Once. Take your time with the first
-word: until you have said one, it waits ten.
+word: until you have said one, it waits ten. A yap you forgot ends after an hour, and if you set "Stop after quiet" to
+Off, after ten minutes without a word.
 
 <img src="img/tap.webp" alt="A lemon wears one earbud. The earbud is tapped, the lemon talks, its words show in the app's pop-up, and after a second tap they stand in a note. A drawing, not a recording." width="480">
 
@@ -180,7 +181,7 @@ It fetches three speech models (1.9 GB) and compiles the app on your computer.
             home.stateVersion = "26.11"; # Home Manager's own required line: your NixOS release
             programs.taptoyap = {
               enable = true;
-              settings.ui.popup = "minimal"; # any key of the config file; only what you set is written, once
+              # settings.ui.popup = "minimal"; # any key of the config file; only what you set is written, once
             };
           };
         }
@@ -191,7 +192,7 @@ It fetches three speech models (1.9 GB) and compiles the app on your computer.
 ```
 
 If Home Manager writes your Hyprland config (`wayland.windowManager.hyprland.enable`), it also needs
-`configType = "lua"` there. In every other case, a hand-written Hyprland config included, bind Super yourself, as step 5 of "Install on other distros" says. Check it with `taptoyap status`. The tray icon (your bar
+`configType = "lua"` there. In every other case, a hand-written Hyprland config included, give it a key, as step 5 of "Install on other distros" says; what GNOME and KDE Plasma then ask stands in step 6 there. Check it with `taptoyap status`. The tray icon (your bar
 needs a tray, such as Waybar's) turns it off and on, opens the settings and quits. Only the
 earbud's own tap starts a yap, not the keyboard's media keys. To update, run `nix flake update taptoyap` and switch. To remove it, take those lines out,
 switch, and delete `~/.config/taptoyap`.
@@ -201,44 +202,50 @@ switch, and delete `~/.config/taptoyap`.
 <details>
 <summary>Install on other distros</summary>
 
-Tried on Ubuntu 26.04 and 24.04, Debian 13, Fedora 45 and Arch (December 2026), each on its own Sway,
-with a recording played into a virtual microphone. Hyprland and niri take the words the same way as Sway. GNOME and KDE Plasma
-ask you first: see "On GNOME and KDE Plasma" in the README.
-
-**1. Get it.** The download is for x86_64 processors with AVX2 (most since 2013) and needs glibc 2.39 or newer:
-Ubuntu 24.04, Debian 13, Fedora 40, or later (`ldd --version` says yours). On Debian 12 it does not start. Download the tarball and its `.sha256` from
-[Releases](https://github.com/Smitner-Studio/taptoyap/releases), check it
-(`sha256sum -c taptoyap-*.tar.gz.sha256`), unpack it and put `taptoyap` on your `PATH`. On
-anything else, build it (step 2); that is not tried.
-
-**2. Packages.** To run it (a Wayland desktop has most of these already). Debian takes Ubuntu's line; on Arch,
-`vulkan-swrast` is for a computer without a graphics chip's own Vulkan driver:
+Seven steps, with blocks to copy into a terminal, for a desktop on Wayland, an x86_64 processor with AVX2 (most since
+2013) and glibc 2.39 or newer: Arch, or Ubuntu 24.04, Debian 13, Fedora 40, or later. This asks your computer: it should
+say `wayland`, a number over 0, and 2.39 or more.
 
 ```sh
-# Ubuntu
-sudo apt install libvulkan1 mesa-vulkan-drivers libxkbcommon0 libfontconfig1 wl-clipboard wtype pipewire-bin curl
-# Fedora
-sudo dnf install vulkan-loader mesa-vulkan-drivers libxkbcommon fontconfig wl-clipboard wtype pipewire-utils curl
-# Arch
-sudo pacman -S --needed vulkan-icd-loader vulkan-swrast libxkbcommon fontconfig wl-clipboard wtype pipewire pipewire-audio curl
+echo $XDG_SESSION_TYPE; grep -c avx2 /proc/cpuinfo; ldd --version | head -n 1
 ```
 
-To build it too, on Ubuntu or Fedora, get the source first (it needs `git`), and run everything below in its folder:
-`git clone https://github.com/Smitner-Studio/taptoyap && cd taptoyap`. rustup reads the pinned toolchain from
-`rust-toolchain.toml` there. Have several GB of memory free.
+On X11, which Linux Mint starts with, it says that it needs Wayland and ends. For another processor or an older glibc,
+build it ("Build it yourself" in the README); that is not tried.
+
+Tried in December 2026, with a recording played into a virtual microphone: on Ubuntu 26.04 as it comes, with GNOME, and
+with Sway on Ubuntu 26.04 and 24.04, Debian 13, Fedora 45 and Arch. niri takes the words the same way as Sway, and so does
+Hyprland with a `hyprland.conf`; with a `hyprland.lua` it presses the paste key itself.
+
+**1. Get it.** From [Releases](https://github.com/Smitner-Studio/taptoyap/releases) download the newest
+`taptoyap-…-x86_64-linux.tar.gz` and the `.sha256` beside it. This checks them, asks your password to put `taptoyap` into
+`/usr/local/bin`, where every program finds it, and Tap to Yap among your programs, and deletes the download:
 
 ```sh
-# Ubuntu
-sudo apt install build-essential cmake pkg-config glslc spirv-headers libvulkan-dev libxkbcommon-dev libfontconfig-dev curl
-# Fedora
-sudo dnf install gcc gcc-c++ make cmake pkgconf-pkg-config glslc spirv-headers-devel vulkan-loader-devel libxkbcommon-devel fontconfig-devel curl
-
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-. ~/.cargo/env
-cargo build --release --locked
+cd ~/Downloads 2> /dev/null || cd "$(xdg-user-dir DOWNLOAD)" && sha256sum -c taptoyap-*-linux.tar.gz.sha256 && tar xzf taptoyap-*-linux.tar.gz &&
+sudo install taptoyap-*-linux/taptoyap /usr/local/bin/ && sudo cp -r taptoyap-*-linux/share /usr/local/ && rm -r taptoyap-*-linux*
 ```
 
-The program is then `target/release/taptoyap`.
+If it says "No such file", your browser put them into another folder: write that one in place of `~/Downloads`.
+
+**2. Packages.** Your desktop has most of these already. On Ubuntu or Debian:
+
+```sh
+sudo apt install libvulkan1 mesa-vulkan-drivers libxkbcommon0 libfontconfig1 wl-clipboard pipewire-bin curl
+```
+
+On Fedora:
+
+```sh
+sudo dnf install vulkan-loader mesa-vulkan-drivers libxkbcommon fontconfig wl-clipboard pipewire-utils curl
+```
+
+On Arch, with the Vulkan driver of your graphics card behind it if you have none yet: `vulkan-radeon`, `vulkan-intel` or
+`nvidia-utils`; without a card, `vulkan-swrast`.
+
+```sh
+sudo pacman -S --needed vulkan-icd-loader libxkbcommon fontconfig wl-clipboard pipewire pipewire-audio curl
+```
 
 **3. The model.** The app never downloads one. Fetch Whisper large-v3-turbo (620 MB), check it and
 name it in the config file. Each line runs only if the one before went well, and typing it again does no harm:
@@ -250,72 +257,187 @@ echo "06fc9923c09fb3ae878ea12c34d1be3ed18fad039ab14b4b045c7b6c40af56b2  whisper.
 { grep -qsE '^(\[engine\]|engine\.)' ~/.config/taptoyap/config.toml || printf '\n[engine]\nmodel = "%s"\n' "$PWD/whisper-large-v3-turbo-Q5_K_M.gguf" >> ~/.config/taptoyap/config.toml; }
 ```
 
-If your config already has an `[engine]` block or an `engine.` line, name the file there yourself.
+If your config already has an `[engine]` block or an `engine.` line, name the file there yourself. Whisper is made for a
+graphics card. Without one it reads on the processor, and you wait about as long as you spoke, on an older laptop longer:
+then take Parakeet as well, under "Another model instead of Whisper" in the README.
 
-**Cohere instead.** A second model (530 MB). It hears English only and does not use your words list.
-After step 3, this fetches it, checks it and puts it in Whisper's place, in the same way. If your config has a
-`name` for the engine already, it stops and says so:
-
-```sh
-cd ~/.local/share/taptoyap &&
-{ ! grep -qE '^(engine\.)?name *=' ~/.config/taptoyap/config.toml || { echo "Stopped: config.toml names an engine already. Change its name and model there."; false; }; } &&
-curl -Lo cohere.part https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf &&
-echo "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89  cohere.part" | sha256sum -c && mv cohere.part cohere-transcribe-2.0-nano-Q8_0.gguf &&
-sed -i "s|^model = .*/whisper-large-v3-turbo-Q5_K_M.gguf\"|name = \"cohere\"\nmodel = \"$PWD/cohere-transcribe-2.0-nano-Q8_0.gguf\"|" ~/.config/taptoyap/config.toml
-```
-
-If the app runs, `taptoyap reload` then answers `ok` with `engine=cohere`, or `err` and why. If it names another engine, write
-`name = "cohere"` and the file's path as `model` under `[engine]` in `config.toml` yourself. To go back, take the
-`name` line out of the file and name Whisper's file under `model` again. Version 0.2.0 does not start with
-that `name` line.
-
-**4. The earbud.** One udev rule lets your login read the earbud's tap button and nothing else. Put
-it in place, then reconnect the earbud:
+**4. The earbud.** Without a Bluetooth earbud, leave this out. One udev rule lets your login read the earbud's tap
+button and nothing else. Put it in place, then reconnect the earbud:
 
 ```sh
 echo 'SUBSYSTEM=="input", KERNEL=="event*", DEVPATH=="/devices/virtual/input/*", ATTRS{id/bustype}=="0005", ATTRS{name}=="* (AVRCP)", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-taptoyap-avrcp.rules
 sudo udevadm control --reload
 ```
 
-**5. Start it and bind the keys.** Run `taptoyap run` at login (your compositor's autostart; on
-Sway, `exec taptoyap run` in its config; on GNOME and KDE the desktop's own startup settings) and check it with `taptoyap status`. Bind Super's press to
-`taptoyap tap down` and its release to `taptoyap tap up`; where your desktop cannot bind a lone
-Super, bind `taptoyap toggle` to a key instead. `taptoyap settings` opens the settings, and
-`taptoyap off` pauses it.
+**5. The key.** Give the command `taptoyap toggle` a key: one press starts a yap, the next ends it. Super+Y (Super is the
+Windows key) is free on these desktops as they come.
 
-Start it now with `taptoyap open`; while it runs, the same command opens the settings. To quit, use the
-tray icon or `pkill -x taptoyap`. **To update**, quit it, wait two
-seconds until it is gone, put the new `taptoyap` in place of the old one and start it with `taptoyap open`.
+- **GNOME**: copy this, which adds Super+Y to your own keyboard shortcuts and changes nothing else. Or by hand: in
+  Settings, under Keyboard, open View and Customize Shortcuts, then Custom Shortcuts, and add one, with any name.
 
-**To remove it**, delete the binary, the binds, `/etc/udev/rules.d/70-taptoyap-avrcp.rules`,
-`~/.config/taptoyap`, `~/.local/share/taptoyap` and `~/.local/state/taptoyap`.
+  ```sh
+  k=org.gnome.settings-daemon.plugins.media-keys p=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/taptoyap/
+  gsettings set $k.custom-keybinding:$p name 'Tap to Yap'
+  gsettings set $k.custom-keybinding:$p command 'taptoyap toggle'
+  gsettings set $k.custom-keybinding:$p binding '<Super>y'
+  gsettings set $k custom-keybindings "$(gsettings get $k custom-keybindings | sed "\|'$p'|b; s|^@as \[\]|['$p']|; t; s|]\$|, '$p']|")"
+  ```
+
+- **KDE Plasma**: in System Settings, under Keyboard, Shortcuts, choose Add New, then Command or Script, type
+  `taptoyap toggle` and press Add. Then click on it in the list, press Add under Custom shortcuts, press the keys, and Apply.
+- **Hyprland, Sway, niri**: a line in its config, and one more for step 7:
+
+  | | the key | start at login |
+  |---|---|---|
+  | Sway | `bindsym Mod4+y exec taptoyap toggle` | `exec taptoyap open` |
+  | `hyprland.conf` | `bind = SUPER, Y, exec, taptoyap toggle` | `exec-once = taptoyap open` |
+  | `hyprland.lua` | `hl.bind("SUPER + Y", hl.dsp.exec_cmd("taptoyap toggle"))` | `hl.on("hyprland.start", function () hl.exec_cmd("taptoyap open") end)` |
+  | niri, the key among its `binds` | `Super+Y { spawn "taptoyap" "toggle"; }` | `spawn-at-startup "taptoyap" "open"` |
+
+  For the double tap on Super, bind its press to `taptoyap tap down` and its release to `taptoyap tap up`. GNOME and KDE
+  Plasma keep Super for themselves, and niri cannot bind a release yet.
+
+**6. Start it.**
+
+```sh
+taptoyap open
+```
+
+GNOME and KDE Plasma now ask, once, whether it may press keys. GNOME's window is called Remote Desktop and does not name the
+app: switch on Allow Remote Interaction, leave Remember This Selection ticked, and press Share. KDE's is about Remote Control:
+leave its box ticked and press Allow, which older versions call Approve or Share. If you say no, nothing is typed: each yap's words wait on the clipboard, a message says
+so, and the next start asks again.
+
+Now click into a text field in your browser or editor, press your key or tap the earbud, talk, and press again: your
+words are typed there. A terminal on GNOME first needs its paste key named: see "On GNOME and KDE Plasma" in the README.
+
+**7. Start it at login.** On GNOME and KDE Plasma this file does it:
+
+```sh
+mkdir -p ~/.config/autostart && printf '[Desktop Entry]\nType=Application\nName=Tap to Yap\nExec=/usr/local/bin/taptoyap run\n' > ~/.config/autostart/taptoyap.desktop
+```
+
+On Hyprland, Sway and niri it is the table's last column in step 5.
+
+**While it runs**, `taptoyap open`, or Tap to Yap among your programs, opens the settings. A click on the lemon in the tray
+switches it off, and another on again, as `taptoyap off` and `taptoyap on` do. The lemon's menu or `pkill -x taptoyap` quits it.
+
+**When a yap is not typed**, its words are on the clipboard until your next yap takes their place, unless a message says
+otherwise. The message says why, if the app can tell; the log says it exactly: `journalctl --user -b | grep taptoyap:`. Or
+run `taptoyap run` in a terminal: it takes the running one's place and has its log there.
+
+**To update**, delete older downloads of it, the unpacked folder too, do step 1 again, and restart it:
+`pkill -x taptoyap; sleep 2; taptoyap open`.
+An older page let you choose its place: if `command -v taptoyap` names another than `/usr/local/bin/taptoyap`, delete that one first.
+
+**To remove it**, take out its key where you set it. On GNOME this takes out the one that step 5 copied in:
+
+```sh
+k=org.gnome.settings-daemon.plugins.media-keys p=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/taptoyap/
+gsettings set $k custom-keybindings "$(gsettings get $k custom-keybindings | sed "s|'$p', ||; s|, '$p'||; s|\['$p'\]|[]|")"
+gsettings reset-recursively $k.custom-keybinding:$p
+```
+
+Then quit it, take back its permission to press keys, and delete all it has:
+
+```sh
+pkill -x taptoyap
+[ ! -f ~/.local/state/taptoyap/portal-token ] || gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore --object-path /org/freedesktop/impl/portal/PermissionStore --method org.freedesktop.impl.portal.PermissionStore.Delete remote-desktop "$(cat ~/.local/state/taptoyap/portal-token)"
+rm -rf ~/.config/autostart/taptoyap.desktop ~/.config/taptoyap ~/.local/share/taptoyap ~/.local/state/taptoyap
+sudo rm -f /usr/local/bin/taptoyap /etc/udev/rules.d/70-taptoyap-avrcp.rules /usr/local/share/applications/taptoyap.desktop \
+  /usr/local/share/icons/hicolor/scalable/apps/taptoyap.svg
+```
+
+The packages stay, for other programs may use them; on a clean Ubuntu 26.04 only `wl-clipboard` and `curl` were new.
 
 </details>
 
 <details>
 <summary>On GNOME and KDE Plasma</summary>
 
-Tried on GNOME 51 and on KDE Plasma 6.8's window manager, both without a screen and with test words,
-not yet at a real desk.
-
-**Allow it to type, once.** Both let an app press keys only with your permission, so the first start
-asks. GNOME's window is called Remote Desktop and does not name the app: switch on Allow Remote
-Interaction, leave Remember This Selection ticked, and press Share. KDE's is called Remote Control
-Requested: press Share. The next start does not ask. If you say no, nothing is typed: each yap's
-words wait on the clipboard, the pop-up says so, and the next start asks again.
+KDE Plasma was tried with 6.8's window manager alone, without a screen and with test words, not yet at a real desk.
 
 **On GNOME**
 
 - The pop-up is an ordinary window in the middle of the screen, and it has the keyboard while you
   talk. It closes before the words are typed.
-- GNOME does not tell an app which window has focus. The words go to the one that has it when the
-  yap ends, even if you began in another, and the app cannot tell when a paste went nowhere.
-- For the same reason it cannot tell a terminal, which pastes with Ctrl+Shift+V. If you talk to
-  terminals most, put `paste_key = "ctrl-shift-v"` under `[typing]` in the config file.
-- There is no tray icon without a tray extension; `taptoyap settings` opens the settings.
+- GNOME does not tell an app which window has focus, nor whether it took the words. They go to the one that has it when
+  the yap ends, even if you began in another, and a notification comes only when the app could not paste at all.
+- Nor does it say that a window is a terminal, which pastes with Ctrl+Shift+V. If you talk to one, name that key. The app
+  then presses it in every window: a browser takes it too, GNOME's own text fields do not.
+
+  ```sh
+  c=~/.config/taptoyap/config.toml
+  grep -qs '^\[typing\]' "$c" || printf '\n[typing]\n' >> "$c"
+  sed -i '/^paste_key/d; s/^\[typing\]/&\npaste_key = "ctrl-shift-v"/' "$c"; taptoyap reload
+  ```
+
+- The lemon is in the top bar on Ubuntu. A GNOME without a tray extension shows none.
 
 **On KDE Plasma** the words wait for the window you began in, as on Hyprland. KDE shows a
 notification, Remote Control Started, at the first yap after each later start.
+
+</details>
+
+<details>
+<summary>Another model instead of Whisper</summary>
+
+Neither of the two uses your words list. **Parakeet** (740 MB) reads on the processor (on one we tried, ten seconds of speech in
+half a second, where Whisper took nine), so it is the one for a computer without a graphics card; it knows 25 European languages:
+
+```sh
+n=parakeet s=5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7
+u=parakeet-tdt-0.6b-v3-gguf/resolve/d8d8c32cb2017c57e5307767343e97870f8a7f53/parakeet-tdt-0.6b-v3-Q8_0.gguf
+```
+
+Or **Cohere** (530 MB), which hears English only:
+
+```sh
+n=cohere s=2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89
+u=cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf
+```
+
+After those two lines and step 3 of "Install on other distros", this fetches it, checks it and puts it in Whisper's place, in the
+same way. If your config has a `name` for the engine already, it stops and says so:
+
+```sh
+cd ~/.local/share/taptoyap &&
+{ ! grep -qE '^(engine\.)?name *=' ~/.config/taptoyap/config.toml || { echo "Stopped: config.toml names an engine already. Change its name and model there."; false; }; } &&
+curl -Lo $n.part https://huggingface.co/handy-computer/$u && echo "$s  $n.part" | sha256sum -c && mv $n.part ${u##*/} &&
+sed -i "s|^model = .*/whisper-large-v3-turbo-Q5_K_M.gguf\"|name = \"$n\"\nmodel = \"$PWD/${u##*/}\"|" ~/.config/taptoyap/config.toml
+```
+
+If the app runs, `taptoyap reload` then answers `ok` with `engine=` and its name, or `err` and why. If it names another engine,
+write that `name` and the file's path as `model` under `[engine]` in `config.toml` yourself. To go back, take the
+`name` line out of the file and name Whisper's file under `model` again. Version 0.2.0 does not start with
+that `name` line.
+
+</details>
+
+<details>
+<summary>Build it yourself</summary>
+
+This takes the place of step 1 of "Install on other distros". It needs `git` and several GB of free memory. On Ubuntu:
+
+```sh
+sudo apt install build-essential cmake pkg-config glslc spirv-headers libvulkan-dev libxkbcommon-dev libfontconfig-dev curl
+```
+
+On Fedora:
+
+```sh
+sudo dnf install gcc gcc-c++ make cmake pkgconf-pkg-config glslc spirv-headers-devel vulkan-loader-devel libxkbcommon-devel fontconfig-devel curl
+```
+
+Then get the source and build in its folder. rustup reads the pinned toolchain from `rust-toolchain.toml` there:
+
+```sh
+git clone https://github.com/Smitner-Studio/taptoyap && cd taptoyap
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+. ~/.cargo/env
+cargo build --release --locked
+sudo install target/release/taptoyap /usr/local/bin/ && sudo cp -r share/applications share/icons /usr/local/share/
+```
 
 </details>
 
@@ -342,7 +464,8 @@ For my words, follow "Teach it your words" in what `taptoyap words` prints.
 
 Then check: from my home folder, `taptoyap status` answers `ok` and `taptoyap reload` says
 `skipped=0` (on a Mac perhaps `~/.local/bin/taptoyap`). Then tell me how I start my first yap:
-one tap on an earbud if that is on, else the keys.
+one tap on an earbud if that is on, else the keys. Ask me for one into a text window: you are
+done when I say that its words stand there.
 ```
 
 ## Teach it your words
@@ -390,6 +513,17 @@ NixOS you can pick Cohere there; it is kept in the file's first line, a comment,
 an engine it does not know; so you can go back to 0.2.0. With `engine.name = "cohere"` written by
 hand you cannot, until you take it out.
 
+Some settings stand in the file alone:
+
+| key | what it does |
+|---|---|
+| `typing.terminals` | terminals that Tap to Yap does not know, by window class, as `["my.own.terminal"]`: they get Ctrl+Shift+V. `hyprctl activewindow` or `swaymsg -t get_tree` says the class |
+| `typing.paste_key` | `"ctrl-v"` or `"ctrl-shift-v"` for every window; `"auto"` picks it by the window |
+| `typing.only_start_window` | `false` types into the window that has the focus when a yap ends, not the one it began in |
+| `ui.tray` | `false` takes the lemon out of the tray |
+| `engine.model`, `engine.model_sha256` | a model file of your own and its checksum |
+| `endpoint.timeout_secs` | how long your server may take, 10 seconds unless you say so |
+
 <details>
 <summary>Your own server (optional)</summary>
 
@@ -421,6 +555,27 @@ For the server to hear you too, set `engine.name = "endpoint"` and `engine.model
 model (unset, `endpoint.model` is sent). The whole yap goes in one `POST {url}/audio/transcriptions`
 when it ends, so the pop-up shows no words while you speak; it says where your voice goes instead. If the
 server does not answer, that yap is lost: nothing is typed, and the pop-up says so.
+
+</details>
+
+<details>
+<summary>Words from a recording</summary>
+
+`taptoyap read` takes a recording on stdin and prints its words, read by the speech engine in your
+settings. The app need not run, and the microphone stays shut. It wants a WAV of 16 kHz with one
+channel, which ffmpeg makes from nearly anything:
+
+```sh
+ffmpeg -i talk.mp3 -ar 16000 -ac 1 -f wav - | taptoyap read
+```
+
+On a Mac give the app's own path, since the linked command does not find the models inside the app:
+
+```sh
+ffmpeg -i talk.mp3 -ar 16000 -ac 1 -f wav - | ~/Applications/"Tap to Yap.app"/Contents/MacOS/taptoyap read
+```
+
+A recording in which nobody speaks prints nothing. The words are as heard: the tidy-up does not see them.
 
 </details>
 

@@ -16,12 +16,12 @@ use super::pointer;
 use super::popup::FRAME;
 use crate::Result;
 use crate::capture;
-use crate::config::{self, Config, EngineKind, PopupStyle, QuietEnd};
+use crate::config::{self, Config, PopupStyle, QuietEnd};
 use crate::control::Command;
 use crate::core::Handle;
 use crate::endpoint;
 use crate::event::{Event, State};
-use crate::transcribe::packaged;
+use crate::transcribe;
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Div, Entity, FocusHandle, FontWeight,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, SharedString,
@@ -164,6 +164,9 @@ const SIDE_W: f32 = 2. * COLUMN + 8. * UNIT - STAGE_W - 8. * UNIT;
 const BAR_ROOM: f32 = 150.;
 /// The least the panel shrinks to, however short the screen: one section and the title.
 const MIN_H: f32 = 240.;
+/// Its height where the desktop does not tell the screen's: it shows every row and Done, scrolls only the
+/// credits, and fits beside a bar on a laptop's 768 px.
+const UNTOLD_H: f32 = 680.;
 #[cfg(target_os = "linux")]
 const GAP: f32 = 12.;
 /// The kit pads a client-drawn window by 20 px for a shadow and frames it with 1 px. The padding
@@ -190,6 +193,34 @@ const DOUBLE_TAP: &str = if cfg!(target_os = "macos") {
 } else {
     "Double-tap Super"
 };
+
+/// Whether that switch can do anything here, and what stands below it: a desktop may keep Super for itself, and
+/// elsewhere it must be bound first.
+fn own_key() -> (bool, Option<String>) {
+    #[cfg(target_os = "linux")]
+    return match crate::wl::desktop() {
+        Some(desktop) => {
+            let how = format!(
+                "A key of your own does the same. Give the command taptoyap toggle one, such as \
+                 Super+Y, under {}.",
+                desktop.shortcuts()
+            );
+            (false, Some(how))
+        }
+        None => {
+            let how = "Super works once your desktop's config binds it. So does a key of your own, \
+                       with the command taptoyap toggle.";
+            (true, Some(how.into()))
+        }
+    };
+    #[cfg(target_os = "macos")]
+    (true, None)
+}
+
+/// As tall as its content, or as the screen leaves room for: then the sections scroll inside it.
+fn panel_height(screen: Option<f32>) -> f32 {
+    screen.map_or(UNTOLD_H, |h| PANEL_H.min(h - BAR_ROOM).max(MIN_H))
+}
 
 /// Open the settings panel. One already open is closed when `toggle` (the tray's Settings item)
 /// and left open otherwise (`taptoyap open`).
@@ -226,15 +257,13 @@ pub fn open(
         Err(e) => return eprintln!("taptoyap: settings: {e}"),
     };
     let (cfg, handle, slot) = ((**running).clone(), handle.clone(), slot.clone());
-    // As tall as its content, or as the screen leaves room for: then the sections scroll inside it.
     // GPUI knows no display height on Wayland (`primary_display` is `None`), so the compositor is
-    // asked; without an answer the panel keeps its full height.
+    // asked; only Hyprland answers.
     let screen = pointer::focused_height().or_else(|| {
         let display = cx.primary_display()?;
         Some(display.bounds().size.height.as_f32())
     });
-    let height = screen.map_or(PANEL_H, |h| PANEL_H.min(h - BAR_ROOM).max(MIN_H));
-    let panel = size(px(PANEL_W), px(height));
+    let panel = size(px(PANEL_W), px(panel_height(screen)));
     // A floating panel in the screen's bottom right corner, just above the bar whose tray the
     // Settings item came from.
     // An ordinary window (GNOME) is asked for with the kit's padding inside its size.
@@ -254,7 +283,12 @@ pub fn open(
             layer: Layer::Top,
             anchor: Anchor::BOTTOM | Anchor::RIGHT,
             margin: Some((px(0.), px(GAP + PAD), px(GAP + PAD), px(0.))),
-            keyboard_interactivity: KeyboardInteractivity::OnDemand,
+            // GPUI ends the app if a window of ours gets the keyboard before the desk has told it a key
+            // map, which may be only at the next key press. Until then the mouse alone works the panel.
+            keyboard_interactivity: match cx.keyboard_layout().name() {
+                "unknown" => KeyboardInteractivity::None,
+                _ => KeyboardInteractivity::OnDemand,
+            },
             ..Default::default()
         }),
         ..Default::default()
@@ -837,25 +871,7 @@ impl SettingsView {
     fn engine(&self, cx: &mut Context<Self>) -> Div {
         let cfg = &self.model.read(cx).cfg;
         let now = cfg.engine.name;
-        // The app does not start without the model it is told to use, so only what is there is offered.
-        let mut engines: Vec<_> = [
-            ("Whisper", EngineKind::Whisper),
-            ("Cohere", EngineKind::Cohere),
-            ("Parakeet", EngineKind::Parakeet),
-        ]
-        .into_iter()
-        .filter(|&(_, kind)| kind == now || packaged(cfg, kind))
-        .map(|(name, kind)| (format!("{name}, on this computer"), kind))
-        .collect();
-        // A file that names another engine says so instead of passing for Whisper.
-        match now {
-            EngineKind::Endpoint => {
-                let host = cfg.voice_goes_to().unwrap_or("a server");
-                engines.push((format!("Voice goes to {host}"), now));
-            }
-            EngineKind::Stub => engines.push(("Canned test words".to_string(), now)),
-            _ => {}
-        }
+        let engines = transcribe::choices(cfg);
         let current = engines
             .iter()
             .find(|(_, k)| *k == now)
@@ -1188,18 +1204,6 @@ fn section(title: &str, cx: &App) -> Div {
     )
 }
 
-/// What the engine in use does not do, for the line under it: nothing is lost without a word.
-fn limits(cfg: &Config) -> Option<String> {
-    if cfg.engine.name != EngineKind::Cohere {
-        return None;
-    }
-    let english = "Hears English only; Whisper knows other languages.";
-    Some(match cfg.words.len() {
-        0 => english.to_string(),
-        n => format!("{english} It does not read your words list ({n}); Whisper does."),
-    })
-}
-
 /// A line of helper text, which says one thing about the rows above it.
 fn helper(text: &str, cx: &App) -> Div {
     div()
@@ -1257,6 +1261,7 @@ impl Render for SettingsView {
                 .flex_col()
                 .gap(px(MARGIN))
         };
+        let (double_tap, key) = own_key();
         let left = column()
             .child(
                 section("Trigger", cx)
@@ -1267,21 +1272,26 @@ impl Render for SettingsView {
                         |c, on| c.trigger.bluetooth_tap = on,
                         cx,
                     ))
-                    .child(self.flag(
-                        "super",
-                        DOUBLE_TAP,
-                        |c| c.trigger.super_double_tap,
-                        |c, on| c.trigger.super_double_tap = on,
-                        cx,
-                    ))
-                    .child(helper(TRIGGERS, cx)),
+                    .children(double_tap.then(|| {
+                        self.flag(
+                            "super",
+                            DOUBLE_TAP,
+                            |c| c.trigger.super_double_tap,
+                            |c, on| c.trigger.super_double_tap = on,
+                            cx,
+                        )
+                    }))
+                    .child(helper(TRIGGERS, cx))
+                    .children(key.map(|how| helper(&how, cx))),
             )
             .child(
                 section("Voice", cx)
                     .child(self.microphone(cx))
                     .child(helper(MICROPHONE, cx))
                     .child(self.engine(cx))
-                    .children(limits(&self.model.read(cx).cfg).map(|text| helper(&text, cx)))
+                    .children(
+                        transcribe::limits(&self.model.read(cx).cfg).map(|text| helper(&text, cx)),
+                    )
                     .child(self.quiet(cx)),
             );
         let right = column().child(self.tidy(cx));
@@ -1364,6 +1374,7 @@ impl Render for SettingsView {
 mod tests {
     use super::*;
     use crate::capture::StubCapture;
+    use crate::config::EngineKind;
     use crate::core::{self, Parts};
     use crate::event::{Bus, Event};
     use crate::transcribe::StubEngine;
@@ -1480,13 +1491,12 @@ mod tests {
     }
 
     #[test]
-    fn an_engine_that_ignores_the_words_list_says_so() {
-        let mut cfg = Config::default();
-        assert_eq!(limits(&cfg), None);
-        cfg.engine.name = EngineKind::Cohere;
-        assert!(!limits(&cfg).unwrap().contains("words list"), "it is empty");
-        cfg.words = vec![crate::words::Word::new("NixOS")];
-        assert!(limits(&cfg).unwrap().contains("words list (1)"));
+    fn the_panel_fits_its_screen_and_a_small_one_when_nobody_tells_the_height() {
+        assert_eq!(panel_height(Some(1440.)), PANEL_H);
+        assert_eq!(panel_height(Some(800.)), 800. - BAR_ROOM);
+        assert_eq!(panel_height(Some(300.)), MIN_H);
+        // A laptop's 768 px less Plasma's bar.
+        assert!(panel_height(None) + 2. * PAD < 768. - 44.);
     }
 
     #[test]

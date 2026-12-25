@@ -11,14 +11,14 @@
 //! timeout are exact and a test needs no sleeps beyond its own stub's pacing. The `phrase` module
 //! judges every chunk here, on this thread: what is speech, and how long the yap has been quiet.
 
-use crate::capture::{Capture, CaptureGuard, SAMPLE_RATE};
-use crate::config::{Config, EngineKind};
+use crate::capture::{Capture, CaptureGuard, length};
+use crate::config::Config;
 use crate::control::{Command, Reply, Status};
 use crate::event::{Bus, Event, State};
-use crate::phrase::Phrases;
+use crate::phrase::{Phrases, Spans};
 use crate::tap::{Missed, Tap};
 use crate::tidy::Tidy;
-use crate::transcribe::{Engine, Reading, Transcriber};
+use crate::transcribe::{self, Engine, Reading, Transcriber};
 use crate::typing::Sink;
 use crate::{Error, Result};
 use std::sync::Arc;
@@ -28,6 +28,10 @@ use std::time::{Duration, Instant};
 
 /// How long a yap waits for its first word: a person taps, and then thinks.
 const FIRST_WORD: Duration = Duration::from_secs(10);
+/// A yap nobody ends was forgotten, and holds the microphone and 4 MB more a minute: with `quiet_end` off it ends
+/// after this long without speech, and with any setting, for a television can hold it open, at `LONGEST_YAP`.
+const FORGOTTEN: Duration = Duration::from_secs(10 * 60);
+const LONGEST_YAP: Duration = Duration::from_secs(60 * 60);
 
 /// How much audio after the first sound the phrase judge is told is not speech when the clicks
 /// are on: the listening click plays there, so it is never heard as words or as the yap going on.
@@ -44,6 +48,8 @@ const NO_SOUND: &str = "No sound came from the microphone";
 /// How a yap without words ends when nothing failed.
 pub const UNHEARD: &str = "I heard no words";
 const TOO_SHORT: &str = "Too short to hear";
+/// What a press of the person's own key is told while the app is off.
+const OFF: &str = "It's off. The lemon switches it on";
 /// What comes this soon after a yap began, by whatever trigger, still belongs to the gesture that began it
 /// and does not end it: a third press of the key, a tap told twice. It counts from the beginning and not
 /// from the last press, so nobody who drums on the key holds the yap open; and from when the taps were made, not
@@ -187,14 +193,13 @@ impl Handle {
 struct Yap {
     id: u64,
     guard: Option<Box<dyn CaptureGuard>>,
-    samples: u64,
     /// What is typed, and what the pop-up shows before that.
     phrases: Phrases,
     shown: Phrases,
-    /// All of it, only for an engine that reads it whole (`Engine::whole_sound`): 4 MB a minute.
+    /// All of it, for the engine: 4 MB a minute. While `hearing`, only what the pop-up can still show.
     sound: Vec<f32>,
     /// How much audio there was when the judge first heard words.
-    first_word: Option<u64>,
+    first_word: Option<usize>,
     /// The power of the chunks in which the judge heard the speaker, and how many: for the log.
     loud: (f64, u32),
     /// When audio last arrived (wall clock: a stall is the one thing audio time cannot show).
@@ -204,6 +209,18 @@ struct Yap {
     /// Listening for the settings window: no state change, no click, no text, and no end of its
     /// own in the quiet.
     hearing: bool,
+}
+
+impl Yap {
+    fn push(&mut self, samples: &[f32], click: bool) {
+        if self.hearing {
+            let old = self.sound.len() - self.shown.loose();
+            self.sound.drain(..old);
+        }
+        self.sound.extend_from_slice(samples);
+        self.phrases.push(samples, click);
+        self.shown.push(samples, click);
+    }
 }
 
 struct Core {
@@ -223,6 +240,8 @@ struct Core {
     yap: Option<Yap>,
     tap: Tap,
     missed: Missed,
+    /// When the last yap that ended by itself was through: whatever was asked before that was meant for it.
+    by_itself: Option<Instant>,
     /// When the tap that ended the last yap was made.
     ended: Option<Instant>,
 }
@@ -248,6 +267,7 @@ pub fn spawn(parts: Parts, bus: Bus) -> Result<(Handle, JoinHandle<()>)> {
         yap: None,
         tap: Tap::default(),
         missed: Missed::default(),
+        by_itself: None,
         ended: None,
     };
     core.bus.publish(Event::State(State::Idle));
@@ -307,10 +327,10 @@ impl Core {
     /// longer.
     fn check_stall(&mut self) {
         let Some(yap) = self.yap.as_ref() else { return };
-        let limit = if yap.samples > 0 {
-            STALL
-        } else {
+        let limit = if yap.shown.pushed() == 0 {
             STALL_AT_START
+        } else {
+            STALL
         };
         if yap.last_audio.elapsed() >= limit {
             let secs = limit.as_secs();
@@ -414,12 +434,14 @@ impl Core {
         Reply::Ok(self.status())
     }
 
-    /// Start a yap, or end the one running if it did not only just begin. Ignored while off.
+    /// Start a yap, or end the one running if it did not only just begin. Ignored while off, which only a key of
+    /// the person's own is told: two taps on Super can come by chance.
     fn toggle(&mut self, by: By, asked: Instant) -> Reply {
         self.end_hearing();
         self.sink.triggered();
         match self.state {
-            State::Idle if self.told_again(by, asked) => {}
+            State::Off if matches!(by, By::Toggle) => self.bus.publish(Event::Unheard(OFF)),
+            State::Idle if self.told_again(by, asked) || self.meant_to_end(by, asked) => {}
             State::Idle => {
                 if let Err(e) = self.begin(false, asked) {
                     self.refused(&e);
@@ -447,6 +469,18 @@ impl Core {
             );
         }
         again
+    }
+
+    /// Whether this came while a yap that had ended by itself was still being read: who asked did not see that it was
+    /// over and meant to end it. Behind a yap that a tap ended, it is for the next one.
+    fn meant_to_end(&self, by: By, asked: Instant) -> bool {
+        let meant = self.by_itself.is_some_and(|through| asked < through);
+        if meant {
+            eprintln!(
+                "taptoyap: {by} began no yap: it came while the last, which had ended by itself, was being read"
+            );
+        }
+        meant
     }
 
     /// Whether what `by` asked ends the running yap. If not, the log says so: the person sees only that
@@ -519,7 +553,7 @@ impl Core {
             elapsed: self
                 .yap
                 .as_ref()
-                .map_or(Duration::ZERO, |y| elapsed(y.samples)),
+                .map_or(Duration::ZERO, |y| length(y.shown.pushed())),
             engine: self
                 .transcriber
                 .as_ref()
@@ -559,7 +593,6 @@ impl Core {
         self.yap = Some(Yap {
             id,
             guard: Some(guard),
-            samples: 0,
             phrases: Phrases::default(),
             shown: Phrases::shown(),
             sound: Vec::new(),
@@ -570,6 +603,7 @@ impl Core {
             hearing,
         });
         if !hearing {
+            // In this order: the pop-up opens on the state, and by then the last yap's words are pasted.
             self.sink.begin(&self.cfg.typing);
             self.set(State::Listening);
         }
@@ -580,32 +614,18 @@ impl Core {
         let Some(yap) = self.yap.as_mut().filter(|y| y.id == id) else {
             return; // a late chunk from a yap that already ended
         };
-        let n = samples.len() as u64;
         let level = rms(samples);
         // A capture hands over nothing until the device really delivers sound, so the first
         // chunk is the first sound.
-        let first_sound = yap.samples == 0;
-        yap.samples += n;
+        let first_sound = yap.shown.pushed() == 0;
+        let total = yap.shown.pushed() + samples.len();
         yap.last_audio = Instant::now();
         // The listening click sounds just after the first sound: the phrase judge is told to take
         // it as no speech, so it reads neither as words nor as the end of the quiet, but it is
         // still kept, so no first word is lost.
-        let guard = if self.cfg.sounds.clicks && !yap.hearing {
-            samples_in(CLICK_GUARD)
-        } else {
-            0
-        };
-        let click = yap.samples <= guard;
-        yap.phrases.push(samples, click);
-        let whole = self
-            .transcriber
-            .as_ref()
-            .is_some_and(Transcriber::whole_sound);
-        if whole && !yap.hearing {
-            yap.sound.extend_from_slice(samples);
-        }
-        yap.shown.push(samples, click);
-        let (total, quiet, spoke) = (yap.samples, yap.phrases.quiet(), yap.phrases.spoke());
+        let click = self.cfg.sounds.clicks && !yap.hearing && length(total) <= CLICK_GUARD;
+        yap.push(samples, click);
+        let (quiet, spoke) = (yap.phrases.quiet(), yap.phrases.spoke());
         if spoke {
             yap.first_word.get_or_insert(total);
         }
@@ -619,22 +639,27 @@ impl Core {
             self.bus.publish(Event::CaptureStarted);
         }
         self.bus.publish(Event::Level(level));
-        self.bus.publish(Event::Elapsed(elapsed(total)));
+        self.bus.publish(Event::Elapsed(length(total)));
         if talking {
             self.bus.publish(Event::Talking);
         }
         let words = match (self.yap.as_ref(), self.transcriber.as_mut()) {
-            (Some(yap), Some(t)) => t.feed(&yap.shown),
+            (Some(yap), Some(t)) => {
+                if !hearing {
+                    t.read_ahead(&yap.phrases, &yap.sound);
+                }
+                t.feed(&yap.shown, &yap.sound)
+            }
             _ => Default::default(),
         };
         if !words.sure.is_empty() || !words.tentative.is_empty() {
             self.bus.publish(Event::Words(words));
         }
-        if !hearing
-            && let Some(secs) = self.cfg.audio.quiet_end.secs()
-            && quiet >= patience(Duration::from_secs_f32(secs), spoke)
-        {
+        let set = self.cfg.audio.quiet_end.secs();
+        let set = set.map(Duration::from_secs_f32);
+        if !hearing && over(set, spoke, quiet, length(total)) {
             self.end();
+            self.by_itself = Some(Instant::now());
         }
     }
 
@@ -644,12 +669,9 @@ impl Core {
         if !self.yap.as_ref().is_some_and(|y| y.hearing) {
             return;
         }
-        if let Some(mut yap) = self.yap.take() {
-            yap.guard = None;
-            yap.phrases = Phrases::default();
-            if let Some(t) = self.transcriber.as_mut() {
-                t.finish(&mut yap.phrases, Vec::new());
-            }
+        self.yap = None;
+        if let Some(t) = self.transcriber.as_mut() {
+            t.finish(Vec::new(), Spans::default());
         }
         self.rebuild |= self.transcriber.as_ref().is_some_and(Transcriber::died);
     }
@@ -659,7 +681,7 @@ impl Core {
     /// `Off`: whoever switches the app off asked for no words.
     fn end(&mut self) {
         let yap = self.yap.as_ref();
-        let sound = yap.is_some_and(|y| y.samples > 0);
+        let sound = yap.is_some_and(|y| y.shown.pushed() > 0);
         // Without a sound this is still the time the yap began.
         let short = yap.is_some_and(|y| y.last_audio.elapsed() < STALL);
         if self.end_yap(State::Idle) {
@@ -687,7 +709,7 @@ impl Core {
         });
         let loud = loud.map_or(String::new(), |db| format!(", speech at {db:.0} dBFS"));
         let first = first.map_or("no words heard".to_string(), |samples| {
-            format!("first words by {:.1} s", elapsed(samples).as_secs_f32())
+            format!("first words by {:.1} s", length(samples).as_secs_f32())
         });
         self.set(State::Finishing);
         if let Some(y) = self.yap.as_mut() {
@@ -700,7 +722,7 @@ impl Core {
         } = match (self.yap.as_mut(), self.transcriber.as_mut()) {
             (Some(yap), Some(t)) => {
                 let sound = std::mem::take(&mut yap.sound);
-                t.finish(&mut yap.phrases, sound)
+                t.finish(sound, yap.phrases.ended())
             }
             _ => Reading::default(),
         };
@@ -738,26 +760,21 @@ fn same_gesture(since: Duration) -> bool {
     since < GESTURE
 }
 
+/// Whether a yap `total` long, `quiet` since its last words, ends by itself; `set` is `quiet_end`, none for off.
+fn over(set: Option<Duration>, spoke: bool, quiet: Duration, total: Duration) -> bool {
+    quiet >= set.map_or(FORGOTTEN, |set| patience(set, spoke)) || total >= LONGEST_YAP
+}
+
 /// How long a yap may be quiet: `set` once somebody has spoken, and before that at least
 /// `FIRST_WORD`, since people tap and then think.
 fn patience(set: Duration, spoke: bool) -> Duration {
     if spoke { set } else { set.max(FIRST_WORD) }
 }
 
-fn samples_in(d: Duration) -> u64 {
-    d.as_micros() as u64 * u64::from(SAMPLE_RATE) / 1_000_000
-}
-
-/// Whether the engine and capture built for `old` are not the ones `new` asks for. Only what
-/// `Build` reads counts, and only for the engines that read it: the endpoint's address is the
-/// endpoint engine's alone (the tidy-up reads it too, but the tidy-up is rebuilt on every
-/// reload), and the studio words reach Whisper and the endpoint engine, not Parakeet.
+/// Whether the engine and capture built for `old` are not the ones `new` asks for (the tidy-up is
+/// rebuilt on every reload).
 fn needs_rebuild(old: &Config, new: &Config) -> bool {
-    let kind = new.engine.name;
-    old.engine != new.engine
-        || old.audio.source != new.audio.source
-        || (kind == EngineKind::Endpoint && old.endpoint != new.endpoint)
-        || (matches!(kind, EngineKind::Whisper | EngineKind::Endpoint) && old.words != new.words)
+    transcribe::changed(old, new) || old.audio.source != new.audio.source
 }
 
 /// Stands in for the capture while a rebuild is under way or failed: every use is an error.
@@ -767,10 +784,6 @@ impl Capture for Unavailable {
     fn start(&mut self, _: AudioTx) -> Result<Box<dyn CaptureGuard>> {
         Err(Error::new("capture: not built"))
     }
-}
-
-fn elapsed(samples: u64) -> Duration {
-    Duration::from_micros(samples * 1_000_000 / u64::from(SAMPLE_RATE))
 }
 
 /// The mean level in dBFS of `n` chunks with this much power together; none for no chunk.
@@ -811,8 +824,57 @@ mod tests {
     }
 
     #[test]
+    fn a_forgotten_yap_ends_after_ten_quiet_minutes_or_an_hour_in_all() {
+        let min = |m: u64| Duration::from_secs(60 * m);
+        // Off: a word within ten minutes keeps it open, until the hour.
+        assert!(!over(None, true, min(9), min(59)));
+        assert!(over(None, true, min(10), min(10)));
+        assert!(over(None, false, min(10), min(10)));
+        assert!(over(None, true, min(0), min(60)));
+        // Three seconds: a television holds it open, until the hour.
+        let set = Some(Duration::from_secs(3));
+        assert!(!over(set, true, min(0), min(59)));
+        assert!(over(set, true, min(0), min(60)));
+    }
+
+    #[test]
     fn the_log_says_how_loud_the_speech_was_in_dbfs() {
         assert_eq!(loudness((0.0, 0)), None);
         assert!((loudness((0.03, 3)).unwrap() + 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hear_me_keeps_no_sound_but_what_the_pop_up_can_still_show_and_a_yap_keeps_all() {
+        for hearing in [true, false] {
+            let mut yap = Yap {
+                id: 0,
+                guard: None,
+                phrases: Phrases::default(),
+                shown: Phrases::shown(),
+                sound: Vec::new(),
+                first_word: None,
+                loud: (0.0, 0),
+                last_audio: Instant::now(),
+                asked: Instant::now(),
+                hearing,
+            };
+            // A minute of a second of speech and a second of quiet in turn, told apart by where it was said.
+            let said = |i: usize| [0.14, 0.001][i / 16_000 % 2] * (i as f32 * 0.3).sin();
+            let all: Vec<f32> = (0..60 * 16_000).map(said).collect();
+            let mut told = 0;
+            for chunk in all.chunks(320) {
+                yap.push(chunk, false);
+                let gone = yap.shown.pushed() - yap.sound.len();
+                assert_eq!(yap.sound, all[gone..yap.shown.pushed()]);
+                let sealed = yap.shown.sealed()[told..].iter().cloned();
+                for span in sealed.chain(yap.shown.open()) {
+                    assert!(span.start >= gone, "a phrase whose sound is gone");
+                }
+                told = yap.shown.sealed().len();
+                assert!(!hearing || yap.sound.len() <= 9 * 16_000);
+            }
+            assert!(told > 20);
+            assert!(hearing || yap.sound.len() == all.len());
+        }
     }
 }

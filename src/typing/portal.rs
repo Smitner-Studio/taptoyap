@@ -1,17 +1,20 @@
 //! The paste key through the desktop's own remote-input permission (the xdg RemoteDesktop portal),
 //! for a compositor with no virtual-keyboard protocol (GNOME, KDE). The person is asked once, at
 //! the first start; the portal's restore token is kept in the state directory. With it a session
-//! opens without a question. GNOME shows an orange dot for as long as one is open, so there each
+//! opens without a question, if we say who we are: the portal keeps it by the app's name, and else takes for one
+//! what started us, a terminal today and the login tomorrow. GNOME shows an orange dot for as long as one is open, so there each
 //! paste opens its own and closes it; KDE puts up a notification each time one opens, so there the
 //! first is held for the run, as it is anywhere without a token (the person unticked "remember").
 //!
 //! A question waits on the person, so it is asked on a thread of its own. A yap that ends before
 //! the answer, or after a no, keeps its words on the clipboard and says why.
 
+use crate::wl::POPUP_HAS_KEYBOARD;
 use crate::{Error, Result};
 use ashpd::desktop::remote_desktop::{DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
 use ashpd::desktop::{PersistMode, ResponseError, Session};
-use ashpd::zbus::block_on;
+use ashpd::zbus::{Connection, Variant, block_on};
+use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -98,7 +101,20 @@ fn keep(token: &str) -> std::io::Result<()> {
 }
 
 async fn connect(hold: bool) -> std::result::Result<Open, Shut> {
-    let remote = RemoteDesktop::new().await?;
+    let bus = Connection::session().await.map_err(ashpd::Error::from)?;
+    // Our name is that of the desktop file, which must be there. It counts only as the first word on a connection.
+    // A portal older than 1.20 does not know the call and guesses as before.
+    let options = HashMap::<&str, Variant<'_>>::new();
+    let _ = bus
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.host.portal.Registry"),
+            "Register",
+            &("taptoyap", options),
+        )
+        .await;
+    let remote = RemoteDesktop::with_connection(bus).await?;
     let session = remote.create_session(Default::default()).await?;
     let options = SelectDevicesOptions::default()
         .set_devices(DeviceType::KEYBOARD)
@@ -168,8 +184,6 @@ pub(super) struct Portal {
     /// Keep a session even when the next would open without a question (KDE).
     hold: bool,
     refused: bool,
-    /// Why the last keys were not sent, for the pop-up, when it was the permission.
-    why: Option<&'static str>,
 }
 
 impl Portal {
@@ -185,14 +199,14 @@ impl Portal {
         }
     }
 
-    pub(super) fn why(&self) -> Option<&'static str> {
-        self.why
-    }
-
     /// Send `keys` in order.
     pub(super) fn send(&mut self, keys: &[(Key, KeyState)]) -> Result<()> {
-        self.why = None;
         let (open, was_open) = self.session()?;
+        // The next yap waited no longer (`PASTED_WITHIN`), and its pop-up would get the keys.
+        if POPUP_HAS_KEYBOARD.load(Ordering::SeqCst) {
+            self.held = Some(open);
+            return Err(Error::new("the next yap began before the paste key"));
+        }
         let mut sent = press(open, keys);
         if was_open && matches!(sent, Err(Some(_))) {
             // The desktop ended it since the last yap: its portal restarted, or someone pressed stop.
@@ -209,7 +223,7 @@ impl Portal {
     fn session(&mut self) -> Result<(Open, bool)> {
         if let Some(rx) = &self.asking {
             match rx.try_recv() {
-                Err(TryRecvError::Empty) => return Err(self.still_asking()),
+                Err(TryRecvError::Empty) => return Err(still_asking()),
                 // It failed, which the journal has: try again now.
                 Err(TryRecvError::Disconnected) | Ok(Err(Shut::Failed(_))) => self.asking = None,
                 Ok(answer) => {
@@ -219,7 +233,7 @@ impl Portal {
             }
         }
         if self.refused {
-            return Err(self.said_no());
+            return Err(said_no());
         }
         if let Some(open) = self.held.take() {
             return Ok((open, true));
@@ -234,7 +248,7 @@ impl Portal {
             Err(_) => {
                 wanted.store(false, Ordering::SeqCst);
                 self.asking = Some(rx);
-                Err(self.still_asking())
+                Err(still_asking())
             }
         }
     }
@@ -243,27 +257,27 @@ impl Portal {
         answer.map_err(|shut| match shut {
             Shut::No => {
                 self.refused = true;
-                self.said_no()
+                said_no()
             }
             Shut::Failed(e) => Error::new(format!("the remote-input portal: {e}")),
         })
     }
+}
 
-    fn said_no(&mut self) -> Error {
-        self.why = Some("Not allowed to type. It's on your clipboard.");
-        Error::new(
-            "the desktop was told that Tap to Yap may not type; the words are on the clipboard. \
-             Start Tap to Yap again to be asked again",
-        )
-    }
+fn said_no() -> Error {
+    Error::new(
+        "the desktop was told that Tap to Yap may not type; the words are on the clipboard. \
+         Start Tap to Yap again to be asked again",
+    )
+    .say("Not allowed to type")
+}
 
-    fn still_asking(&mut self) -> Error {
-        self.why = Some("Allow the typing first. It's on your clipboard.");
-        Error::new(
-            "the desktop is asking whether Tap to Yap may type and has no answer yet; the words \
-             are on the clipboard",
-        )
-    }
+fn still_asking() -> Error {
+    Error::new(
+        "the desktop is asking whether Tap to Yap may type and has no answer yet; the words \
+         are on the clipboard",
+    )
+    .say("Allow typing first")
 }
 
 /// Open a session on a thread of its own. When `wanted` is off by the time it opens and it is good
@@ -325,13 +339,15 @@ mod tests {
             asking: Some(rx),
             ..Portal::default()
         };
-        assert!(portal.send(&keys).unwrap_err().0.contains("no answer yet"));
-        assert!(portal.why().unwrap().contains("Allow"));
+        let told = portal.send(&keys).unwrap_err();
+        assert!(told.0.contains("no answer yet"));
+        assert_eq!(told.plain(), "Allow typing first");
         tx.send(Err(Shut::No)).unwrap();
         // Told no, and the next yap is told again without a new question.
         for _ in 0..2 {
-            assert!(portal.send(&keys).unwrap_err().0.contains("may not type"));
-            assert!(portal.why().unwrap().contains("Not allowed"));
+            let told = portal.send(&keys).unwrap_err();
+            assert!(told.0.contains("may not type"));
+            assert_eq!(told.plain(), "Not allowed to type");
         }
     }
 }

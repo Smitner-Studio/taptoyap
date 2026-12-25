@@ -25,6 +25,8 @@
 #[cfg(target_os = "linux")]
 mod desk;
 #[cfg(target_os = "linux")]
+mod keys;
+#[cfg(target_os = "linux")]
 mod kwin;
 #[cfg(target_os = "linux")]
 mod portal;
@@ -38,9 +40,9 @@ pub use desk::WaylandDesk;
 #[cfg(target_os = "linux")]
 use desk::WaylandDesk as SessionDesk;
 
-use crate::Result;
 use crate::config::{PasteKey, TypingConfig};
 use crate::event::{Bus, Event, Paste};
+use crate::{Error, Result};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -53,7 +55,8 @@ pub trait Sink: Send {
     /// beat after it, so a modifier still held by the trigger cannot leak into a paste.
     fn triggered(&mut self) {}
     /// A yap begins: the focus to guard is the one now, and `typing` is the config as of this
-    /// yap (a reload before it is already in).
+    /// yap (a reload before it is already in). The microphone is open, and the yap shows once this
+    /// comes back: what the last one still owes may hold it for a moment.
     fn begin(&mut self, _typing: &TypingConfig) {}
     /// The yap is over: `text` is all of it, never empty.
     fn end(&mut self, text: &str);
@@ -124,11 +127,6 @@ pub trait Desk: Send {
     }
     /// Send Ctrl+V, or Ctrl+Shift+V, to `window` (the id `focused` reported) when known.
     fn paste(&mut self, shift: bool, window: Option<&str>) -> Result<()>;
-    /// Why the last paste key was not sent, for the pop-up, when the desktop does not let this
-    /// app type.
-    fn refused(&self) -> Option<&'static str> {
-        None
-    }
 }
 
 /// On macOS the paste is a key press that carries its own modifiers (`macos/desk.rs`), whatever is held,
@@ -139,6 +137,11 @@ const AFTER_TRIGGER: Duration =
 /// and the paste went nowhere.
 const READ_WITHIN: Duration = Duration::from_secs(2);
 const END_GRACE: Duration = Duration::from_secs(10);
+/// The most a yap waits until the last one's words are pasted, before it shows: on GNOME its pop-up
+/// takes the keyboard, and with it their paste key.
+const PASTED_WITHIN: Duration = Duration::from_secs(1);
+/// What the pop-up says of words that no window took.
+const NOWHERE: &str = "Went nowhere!";
 
 const TERMINALS: &[&str] = &[
     "foot",
@@ -160,6 +163,22 @@ fn app_name(class: &str) -> &str {
         return class;
     }
     class.rsplit('.').next().unwrap_or(class)
+}
+
+/// What the pop-up says of words that did not land: why, and where they are.
+#[cfg(target_os = "linux")]
+fn not_typed(why: &str, kept: bool) -> String {
+    let stop = if why.ends_with('!') { "" } else { "." };
+    let now = if kept {
+        "It's on your clipboard."
+    } else {
+        "Nothing was typed."
+    };
+    format!("{why}{stop} {now}")
+}
+#[cfg(target_os = "macos")]
+fn not_typed(_why: &str, _kept: bool) -> String {
+    crate::macos::not_typed().into()
 }
 
 /// Parts of a class that mark a terminal. "term" is xterm, wezterm, terminator, xfce4-terminal,
@@ -311,9 +330,8 @@ impl<D: Desk> Typist<D> {
                 "taptoyap: the paste was not read in {} ms",
                 READ_WITHIN.as_millis()
             );
-            (self.report)("typing: the paste went nowhere; the words wait on the clipboard".into());
-            self.rescue(&l.text);
-            (self.paste)(Paste::Unpasted);
+            let why = Error::new("the paste went nowhere; the words wait on the clipboard");
+            self.unpasted(&l.text, why.say(NOWHERE), true);
         }
     }
 
@@ -323,8 +341,9 @@ impl<D: Desk> Typist<D> {
             PasteKey::CtrlV => false,
             PasteKey::CtrlShiftV => true,
         };
-        let mut before = None;
+        let (mut offered, mut before) = (false, None);
         let sent = self.desk.offer(&text).and_then(|()| {
+            offered = true;
             before = self.desk.reads();
             self.desk.paste(shift, cur.map(|w| w.id.as_str()))
         });
@@ -339,37 +358,37 @@ impl<D: Desk> Typist<D> {
                     at: now,
                 });
             }
-            Err(e) => {
-                (self.report)(format!("typing: {e}"));
-                self.rescue(&text);
-                self.waiting = false;
-                (self.paste)(self.desk.refused().map_or(Paste::Unpasted, Paste::Refused));
-            }
+            Err(e) => self.unpasted(&text, e.say("Not typed"), offered),
         }
     }
 
-    /// Put words the window did not take on the clipboard for the person to paste. Not marked
-    /// sensitive: they are the person's to keep, and history may show them.
-    fn rescue(&mut self, text: &str) {
-        if let Err(e) = self.desk.set(text, false) {
+    /// The words did not land: the log gets the exact reason, the pop-up the plain one, and the
+    /// clipboard the words (`offered`: it has them already). They are not marked sensitive there: they
+    /// are the person's to keep, and history may show them.
+    fn unpasted(&mut self, text: &str, why: Error, offered: bool) {
+        (self.report)(format!("typing: {why}"));
+        let set = self.desk.set(text, false);
+        if let Err(e) = &set {
             (self.report)(format!("typing: {e}"));
         }
+        self.waiting = false;
+        let kept = offered || set.is_ok();
+        (self.paste)(Paste::Unpasted(not_typed(why.plain(), kept)));
     }
 
     /// Text that never found its window goes to the clipboard, with an error.
     fn give_up(&mut self) {
         if let Some(text) = self.text.take() {
-            (self.report)("typing: these words did not land; they wait on the clipboard".into());
-            self.rescue(&text);
-            self.waiting = false;
-            (self.paste)(Paste::Unpasted);
+            let why = Error::new("these words did not land; they wait on the clipboard");
+            self.unpasted(&text, why.say(NOWHERE), false);
         }
     }
 }
 
 enum Msg {
     Triggered(Instant),
-    Begin(TypingConfig),
+    /// Answer on this channel when it is taken: all that came before is done.
+    Begin(TypingConfig, Sender<()>),
     End {
         text: String,
         at: Instant,
@@ -427,7 +446,8 @@ impl TypingSink {
                 };
                 match next {
                     Ok(Msg::Triggered(t)) => typist.triggered(t),
-                    Ok(Msg::Begin(c)) => {
+                    Ok(Msg::Begin(c, taken)) => {
+                        let _ = taken.send(());
                         typist.apply(&c);
                         typist.begin();
                     }
@@ -474,7 +494,10 @@ impl Sink for TypingSink {
     }
 
     fn begin(&mut self, typing: &TypingConfig) {
-        let _ = self.tx.send(Msg::Begin(typing.clone()));
+        let (taken, is_taken) = channel();
+        if self.tx.send(Msg::Begin(typing.clone(), taken)).is_ok() {
+            let _ = is_taken.recv_timeout(PASTED_WITHIN);
+        }
     }
 
     fn end(&mut self, text: &str) {
@@ -509,8 +532,12 @@ mod tests {
         fail_paste: bool,
         /// Why, when the desktop does not let the app type.
         refused: Option<&'static str>,
+        /// The clipboard takes nothing.
+        no_clipboard: bool,
         /// The desk panics when asked for the focused window.
         panic_on_focus: bool,
+        /// How long a paste takes.
+        slow: Duration,
     }
 
     #[derive(Clone, Default)]
@@ -534,14 +561,23 @@ mod tests {
         }
         fn set(&mut self, text: &str, sensitive: bool) -> Result<()> {
             let mut w = self.0.lock().unwrap();
+            if w.no_clipboard {
+                return Err(Error::new("wl-copy: gone").say("wl-copy is missing"));
+            }
             w.sensitive = sensitive;
             w.clipboard = Some(text.to_string());
             Ok(())
         }
         fn paste(&mut self, shift: bool, _window: Option<&str>) -> Result<()> {
+            let slow = self.0.lock().unwrap().slow;
+            std::thread::sleep(slow);
             let mut w = self.0.lock().unwrap();
             if w.fail_paste {
-                return Err(crate::Error::new("no paste"));
+                let e = Error::new("no paste");
+                return Err(match w.refused {
+                    Some(why) => e.say(why),
+                    None => e,
+                });
             }
             let Some(text) = w.clipboard.clone() else {
                 panic!("pasted an empty clipboard");
@@ -555,9 +591,6 @@ mod tests {
         }
         fn reads(&mut self) -> Option<u32> {
             self.0.lock().unwrap().reads
-        }
-        fn refused(&self) -> Option<&'static str> {
-            self.0.lock().unwrap().refused
         }
     }
 
@@ -579,6 +612,10 @@ mod tests {
 
     fn held(text: &str) -> String {
         text.to_string()
+    }
+
+    fn nowhere() -> Paste {
+        Paste::Unpasted(not_typed(NOWHERE, true))
     }
 
     #[test]
@@ -736,9 +773,10 @@ mod tests {
     }
 
     #[test]
-    fn the_config_handed_over_at_begin_is_the_one_the_yap_pastes_with() {
+    fn a_yap_pastes_by_the_config_of_its_beginning_and_before_the_next_one_shows() {
         let fake = Fake::default();
         fake.0.lock().unwrap().focus = win("a", "firefox");
+        fake.0.lock().unwrap().slow = Duration::from_millis(50);
         let world = fake.0.clone();
         let mut sink = TypingSink::with_desk(
             fake.clone(),
@@ -751,11 +789,9 @@ mod tests {
         };
         sink.begin(&reload);
         sink.end("one");
-        let start = Instant::now();
-        while fake.0.lock().unwrap().typed.is_empty() {
-            assert!(start.elapsed() < Duration::from_secs(5), "never pasted");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        sink.begin(&TypingConfig::default());
+        // The next one's pop-up opens here, and takes the keyboard on GNOME.
+        assert_eq!(fake.0.lock().unwrap().typed, ["one"]);
         assert_eq!(fake.0.lock().unwrap().keys, [true]);
     }
 
@@ -839,10 +875,7 @@ mod tests {
         assert_eq!(w.clipboard, Some(held("lost words")));
         // One error (the Problem cue and the journal) and one word to the pop-up, once.
         assert_eq!(w.reports.len(), 1);
-        assert_eq!(
-            w.pastes,
-            [Paste::Waiting("firefox".into()), Paste::Unpasted]
-        );
+        assert_eq!(w.pastes, [Paste::Waiting("firefox".into()), nowhere()]);
         assert!(w.typed.is_empty());
     }
 
@@ -871,7 +904,7 @@ mod tests {
         assert_eq!(w.clipboard, Some(held("into the void")));
         assert!(!w.sensitive);
         assert_eq!(w.reports.len(), 1);
-        assert_eq!(w.pastes, [Paste::Unpasted]);
+        assert_eq!(w.pastes, [nowhere()]);
         drop(w);
         assert!(!t.owes());
     }
@@ -895,7 +928,7 @@ mod tests {
         let w = fake.0.lock().unwrap();
         assert_eq!(w.clipboard, Some(held("to the desktop")));
         assert_eq!(w.reports.len(), 1);
-        assert_eq!(w.pastes, [Paste::Unpasted]);
+        assert_eq!(w.pastes, [nowhere()]);
         drop(w);
         assert!(!t.owes());
     }
@@ -988,24 +1021,38 @@ mod tests {
         assert!(w.typed.is_empty());
         assert_eq!(w.clipboard, Some(held("send this")));
         assert_eq!(w.reports.len(), 1);
-        assert_eq!(w.pastes, [Paste::Unpasted]);
+        assert_eq!(w.pastes, [Paste::Unpasted(not_typed("Not typed", true))]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_desktop_that_does_not_let_the_app_type_is_named_and_the_words_wait_on_the_clipboard() {
-        let (fake, t0) = (Fake::default(), Instant::now());
-        {
-            let mut w = fake.0.lock().unwrap();
-            w.fail_paste = true;
-            w.refused = Some("Not allowed to type.");
+    fn words_that_are_not_typed_say_why_and_where_they_are() {
+        for (refused, no_clipboard, say) in [
+            (None, false, "Not typed. It's on your clipboard."),
+            (
+                Some("Not allowed to type"),
+                false,
+                "Not allowed to type. It's on your clipboard.",
+            ),
+            // Nobody is sent to a clipboard that has nothing.
+            (None, true, "wl-copy is missing. Nothing was typed."),
+        ] {
+            let (fake, t0) = (Fake::default(), Instant::now());
+            {
+                let mut w = fake.0.lock().unwrap();
+                w.fail_paste = true;
+                w.refused = refused;
+                w.no_clipboard = no_clipboard;
+            }
+            let mut t = typist(&fake, TypingConfig::default(), t0);
+            t.begin();
+            t.end("send this".into(), t0);
+            t.tick(ms(t0, 0));
+            let pastes = fake.0.lock().unwrap().pastes.clone();
+            assert_eq!(pastes, [Paste::Unpasted(say.into())]);
         }
-        let mut t = typist(&fake, TypingConfig::default(), t0);
-        t.begin();
-        t.end("send this".into(), t0);
-        t.tick(ms(t0, 0));
-        let w = fake.0.lock().unwrap();
-        assert_eq!(w.pastes, [Paste::Refused("Not allowed to type.")]);
-        assert_eq!(w.clipboard, Some(held("send this")));
+        let say = "Went nowhere! It's on your clipboard.";
+        assert_eq!(not_typed(NOWHERE, true), say);
     }
 
     #[test]

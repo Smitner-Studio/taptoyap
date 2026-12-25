@@ -10,6 +10,49 @@ advisory-db`, then `task lint`).
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-25
+
+**On Linux you get from the download to your first yap without knowing the app.**
+
+### Added
+
+- **`taptoyap open` says how the first yap begins** once it has started the app, on Linux, and what the app reports from then on is kept in the system's journal: `journalctl --user -b | grep taptoyap:`. Until now that was thrown away.
+- **On Linux Tap to Yap stands among your programs**: the download now has the entry for the menu and its icon. The README's step 1 puts them and the program below `/usr/local`; if yours lies elsewhere, delete that one when you update.
+- **Your key answers while the app is off, or does not run**: the pop-up says "It's off. The lemon switches it on", or a notification how to start it. Until now a press did nothing.
+- **`taptoyap read` writes the words of a recording**: a WAV goes in on stdin, its text comes out on stdout. The app need not run. The README's "Words from a recording" says how.
+
+### Changed
+
+- **Every speech engine is used in the same way**: each picks what it reads from the yap's whole sound and the places in it where somebody spoke, and gives back the words. The check for nonsense, so far Cohere's alone, now looks at the words of Whisper, Parakeet and a server of your own as well: they are typed as before, and the pop-up says to check them.
+- **Linux needs one package less**: the app presses the paste key itself, without `wtype`.
+- **The tidy-up tells your server that your words are "names and terms"**: until now it called them by a name of ours, which says nothing to a model.
+- **A model that hangs no longer holds the app for long**: Cohere gets at most two minutes for each part of a yap it reads. Until now a Cohere that hung on a yap of ten minutes held the app for half an hour.
+- **Your words come sooner after a long yap with Cohere**: it reads what you said for good while you still talk, at a pause after every 20 seconds or more, so after the tap only the end is left to read. The text is still typed once, when the yap is over.
+- **If the end of a long yap cannot be made out, the pop-up says to check the words**, instead of leaving them out without a word.
+- **One broken character no longer spoils a long yap**: if a speech model wrote a single one, shown as "�", the app took all of the text for nonsense. In a text of twenty words or more it now stays as it is, and you see the spot.
+- **A yap you forgot ends by itself**: if you switched off "Stop after quiet", it ends after ten minutes without a word, and any yap ends after an hour, for instance when a television keeps talking. What was said is typed, as after a tap. Before, the microphone stayed open and the app took 4 MB more memory each minute.
+- **On GNOME and KDE Plasma the settings no longer show "Double-tap Super"**: these desktops keep Super for themselves, so the switch did nothing there. In its place stands how to give Tap to Yap a key of your own.
+- **What turns speech into words is a crate of its own** (`ears/`), without the window and the config, so that another app can use it. Nothing changes for you.
+- **The README** says at its top that your voice stays on your computer, unless you set up a server of your own. And its part for Linux distros leads from the download to the first yap in seven steps, with a block to copy for each system where they differ. New in it: how to give it a key on GNOME, with one paste, and on KDE Plasma, what a terminal on GNOME needs, a line each for Sway, Hyprland and niri, the start at login, the driver of your graphics card on Arch, Parakeet for a computer without a graphics card, a table of the settings that stand in the file alone, where the reason stands when a yap is not typed, and how to take everything away again.
+- **"Tell your agent"** has the agent ask you for one yap into a text window before it says that it is done.
+- `task check`, the walk that uses the app as a person does before a change goes in, now speaks into a microphone too. Until now it put a recording in the microphone's place, so an app that could not open one passed. It also leaves the window for good once, and reads in the small pop-up where the words are then. And no word of the yap may stand in what the app prints.
+
+### Fixed
+
+- **On Linux the pop-up says why a yap was not typed**, for instance "wl-copy is missing", and where your words are. Until now it nearly always said "Went nowhere!". On GNOME a notification says it, for there the pop-up took the keyboard just when you wanted to press Ctrl+V. And the small pop-up no longer cuts the sentence.
+- **A press that is meant to stop a yap no longer starts an empty one**: a yap ends by itself after three seconds of quiet, and on a slow computer its words are then still being read for some seconds. A press in that time began a new yap as soon as they were read; on GNOME its window took the keyboard, and the words were not typed. Now it begins nothing. Behind a yap that you ended yourself, a press still begins the next one.
+- **On Hyprland 0.54 to 0.56 with a `hyprland.conf` your words are typed**: the app asks Hyprland to press the paste key, in Lua, which it takes there for an unknown command. Every yap ended with "Not typed". Now the app presses the key itself then, as on Sway.
+- **On Sway your words are typed into programs that still speak X11 too**, as many for chat and for code do. Until now these heard Ctrl+Escape for the paste key, and the pop-up said "Went nowhere!". niri, and Hyprland with a `hyprland.conf`, get the key in the same way.
+- **GNOME and KDE Plasma ask only once whether the app may type**: they keep your answer under the app's name, and took for that whatever had started it. So after a start from a terminal the next login asked again, at the first yap, which was not typed. Now the app says its name. It needs a desktop of 2025 or newer, and one last question may come after this update.
+- **On GNOME a yap that begins while the last one is still being read no longer costs that one its words**: the new yap's window opened just before the paste key went out, and took it. Nothing was typed, and nothing said so. Now the window comes once the words are typed. If that takes longer than a second, they are on the clipboard, and a notification says so.
+- **On GNOME "Quit" in the lemon's menu waits for a yap that is still being read**, and its words are typed, as after `pkill`. Until now the app was gone at once, and the words with it.
+- **On an X11 desktop, as Linux Mint starts with, the app says that it needs Wayland, and ends**; on a processor without AVX2 it says that. Until now it said that it had started, and then there was nothing to see and no word was typed.
+- **On Linux the settings window fits on a laptop's screen**, so "Done", which closes it, is always in sight. Until now only Hyprland told the app how tall the screen is; everywhere else the window could be taller than that.
+- **On Linux the settings no longer end the app** if they are the first thing you open with the mouse and no key was pressed since it started.
+- **Starting the app from the launcher just as it quits starts it anew**, and `taptoyap toggle` then says that it is not running. Until now either could end with "Connection reset by peer".
+- **On Linux the first yap does not wait for PipeWire's `pw-cat` to say which one it is**: the app asks when it starts, and waits at most two seconds for an answer, for the list of microphones too. The pop-up shows `pw-cat`'s own error also where another program's warning came before it, and an app whose terminal is gone keeps its microphone.
+- **A speech model on this computer forgets a yap when it is over**: until now it held the last sound and its words until the next yap.
+
 ## [0.3.3] - 2026-12-25
 
 **On Ubuntu's own desktop, GNOME, your words are typed.**

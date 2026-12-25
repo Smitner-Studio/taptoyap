@@ -89,11 +89,10 @@
           ui = uiNative pkgs;
           runtimeTools = [
             pkgs.wl-clipboard
-            pkgs.wtype
             pkgs.pipewire
           ];
           # What the dependency build and the app build share. The dependencies see only
-          # Cargo.toml and Cargo.lock (crane stubs the sources), so they rebuild when those change.
+          # the Cargo.toml files and Cargo.lock (crane stubs the sources), so they rebuild when those change.
           common = {
             pname = "taptoyap";
             version = cargoToml.package.version;
@@ -105,6 +104,7 @@
                 ./Cargo.toml
                 ./Cargo.lock
                 ./README.md
+                ./ears
                 ./src
                 ./tests
               ];
@@ -142,10 +142,11 @@
                   "name = \"taptoyap\"\nversion = \"0.0.0\"\n";
             in
             pkgs.runCommand "source" { } ''
-              mkdir -p $out/src
+              mkdir -p $out/src $out/ears/src
               cp ${toml} $out/Cargo.toml
               cp ${lock} $out/Cargo.lock
-              touch $out/src/main.rs $out/src/lib.rs
+              cp ${./ears/Cargo.toml} $out/ears/Cargo.toml
+              touch $out/src/main.rs $out/src/lib.rs $out/ears/src/lib.rs
             '';
           cargoArtifacts = craneLib.buildDepsOnly (
             common
@@ -209,7 +210,6 @@
             ]
             ++ optionals isLinux [
               pkgs.wl-clipboard
-              pkgs.wtype
               pkgs.pipewire
             ]
             ++ (if isLinux then nativeDeps pkgs else [ pkgs.cmake ]);
@@ -229,19 +229,32 @@
           };
         }
         // optionalAttrs isLinux {
+          # What `task ears-android` builds with, but for Google's NDK, which it fetches itself.
+          android = pkgs.mkShell {
+            packages = [
+              ((toolchainFor pkgs).override { targets = [ "aarch64-linux-android" ]; })
+              pkgs.cmake
+              pkgs.curl
+              pkgs.jq
+              pkgs.unzip
+            ];
+          };
           # What `task check` uses the app with (nix/check/check.py): a desk without a screen, a text
-          # field, OCR for the pop-up, a software Vulkan driver and a recording. A shell of its own,
+          # field, a terminal, OCR for the pop-up, a software Vulkan driver and a recording. A shell of its own,
           # so the other tasks do not fetch it.
           check = pkgs.mkShellNoCC {
             packages = [
+              pkgs.dbus
+              pkgs.foot
               pkgs.grim
+              pkgs.pipewire
               pkgs.python3
               pkgs.strace
               pkgs.sway-unwrapped
               (pkgs.tesseract4.override { enableLanguages = [ "eng" ]; })
               pkgs.vulkan-tools
+              pkgs.wireplumber
               pkgs.wl-clipboard
-              pkgs.wtype
               (pkgs.runCommandCC "check-field"
                 {
                   nativeBuildInputs = [ pkgs.pkg-config ];
@@ -258,6 +271,7 @@
               sha256 = "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e";
             };
             CHECK_FONTS = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+            CHECK_BUS = "${pkgs.dbus}/share/dbus-1/session.conf";
             CHECK_VULKAN = "${pkgs.mesa}/share/vulkan/icd.d";
           };
         }

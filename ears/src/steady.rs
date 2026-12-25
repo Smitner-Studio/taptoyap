@@ -3,7 +3,7 @@
 //! and back. So a last word waits until a second guess has heard it or the words pause, and a correction
 //! further left than the newest two waits for the finished phrase.
 
-use super::Word;
+use crate::Word;
 
 /// The newest words, which a new guess may still change.
 const LOOSE: usize = 2;

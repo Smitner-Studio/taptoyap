@@ -15,11 +15,6 @@ const KWIN: &str = "org.kde.KWin";
 const INTERFACE: &str = "studio.taptoyap.KWin";
 const MEMBER: &str = "Focused";
 
-/// Whether `XDG_CURRENT_DESKTOP` (a list, `:` between) names KDE.
-pub(super) fn is_kde(desktop: &str) -> bool {
-    desktop.split(':').any(|d| d == "KDE")
-}
-
 /// The window with focus, one with an empty id when none has it; `None` when KWin does not answer
 /// within `within`.
 pub(super) fn focused(within: Duration) -> Option<Window> {
@@ -97,18 +92,4 @@ async fn run(bus: &Connection, file: &str, plugin: &str) -> ashpd::zbus::Result<
     )
     .await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_plasma_is_asked() {
-        assert!(is_kde("KDE"));
-        assert!(is_kde("X-Custom:KDE"));
-        for other in ["GNOME", "ubuntu:GNOME", "Hyprland", "sway", "niri", ""] {
-            assert!(!is_kde(other), "{other}");
-        }
-    }
 }

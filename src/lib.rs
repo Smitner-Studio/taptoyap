@@ -6,13 +6,13 @@ pub mod config;
 pub mod control;
 pub mod core;
 pub mod endpoint;
-pub mod error;
 pub mod event;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "linux")]
 mod notify;
-pub mod phrase;
+#[cfg(target_os = "linux")]
+mod program;
 mod tap;
 pub mod tidy;
 pub mod transcribe;
@@ -24,12 +24,12 @@ pub mod ui;
 pub mod wl;
 pub mod words;
 
-pub use error::{Error, Result};
 #[cfg(target_os = "macos")]
 pub use macos::{asleep, bundled, signed_as_app, start_failed, trigger};
 
 #[cfg(target_os = "linux")]
 pub use notify::start_failed;
+pub use taptoyap_ears::{Error, Result, phrase};
 
 /// Whether this process is the Mac app, which holds permissions of its own.
 #[cfg(not(target_os = "macos"))]

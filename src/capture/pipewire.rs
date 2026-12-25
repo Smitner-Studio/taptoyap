@@ -2,8 +2,8 @@
 
 use super::{CHUNK, Capture, CaptureGuard, f32_samples};
 use crate::core::AudioTx;
-use crate::{Error, Result};
-use std::io::{BufRead, BufReader, Read};
+use crate::{Error, Result, program};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -28,15 +28,7 @@ impl CaptureGuard for KillOnDrop {}
 
 impl Capture for Microphone {
     fn start(&mut self, tx: AudioTx) -> Result<Box<dyn CaptureGuard>> {
-        // One that knows `--raw` is asked no more. An older one is asked at every yap: a newer can take its place
-        // while the app runs. Without an answer the option stays, for without it a newer one gives no raw sound.
-        static KNOWS_RAW: AtomicBool = AtomicBool::new(false);
-        let mut raw = KNOWS_RAW.load(Ordering::Relaxed);
-        if !raw {
-            let told = knows_raw(Command::new("pw-cat"));
-            KNOWS_RAW.store(told == Some(true), Ordering::Relaxed);
-            raw = told != Some(false);
-        }
+        let raw = wants_raw(Command::new("pw-cat"), &KNOWS_RAW);
         let mut child = record(Command::new("pw-cat"), raw, self.source.as_deref())
             .spawn()
             .map_err(cannot_run)?;
@@ -64,10 +56,31 @@ impl Capture for Microphone {
     }
 }
 
-/// Whether this `pw-cat` knows `--raw`: its own help names it or does not. `None` if no help came.
+/// Whether the `pw-cat` on the PATH has said that it knows `--raw`.
+static KNOWS_RAW: AtomicBool = AtomicBool::new(false);
+
+/// Ask it before the first yap, which would wait for the answer: a program's first start can take half a second.
+pub(super) fn ask() {
+    std::thread::spawn(|| wants_raw(Command::new("pw-cat"), &KNOWS_RAW));
+}
+
+/// Whether to give it `--raw`. One that knows it is asked no more. An older one is asked at every yap: a newer can take
+/// its place while the app runs. Without an answer the option stays, for without it a newer one gives no raw sound.
+fn wants_raw(pw_cat: Command, known: &AtomicBool) -> bool {
+    if known.load(Ordering::Relaxed) {
+        return true;
+    }
+    let told = knows_raw(pw_cat);
+    if told == Some(true) {
+        known.store(true, Ordering::Relaxed);
+    }
+    told != Some(false)
+}
+
+/// Whether this `pw-cat` knows `--raw`: its own help names it or does not. `None` if no help came in time.
 fn knows_raw(mut pw_cat: Command) -> Option<bool> {
-    let help = pw_cat.arg("--help").output().ok()?;
-    let help = help.status.success().then_some(help.stdout)?;
+    let help = program::run(pw_cat.arg("--help"), None, true).ok()?;
+    let help = help.ok.then_some(help.stdout)?;
     Some(String::from_utf8_lossy(&help).contains("--raw"))
 }
 
@@ -85,19 +98,23 @@ fn record(mut pw_cat: Command, raw: bool, source: Option<&str>) -> Command {
     pw_cat
 }
 
-/// The line of `pw-cat`'s stderr that says what is wrong: the first that is no log line of PipeWire's, which begin with
-/// a bracket. Behind an option it does not know comes its whole help. All of it goes into our log as it comes.
+/// The line of `pw-cat`'s stderr that says what is wrong: the first that it calls an error itself, or else the first that
+/// is no log line of PipeWire's, which begin with a bracket. Behind an option it does not know comes its whole help.
+/// All of it goes into our log as it comes.
 fn reason(stderr: impl Read) -> String {
-    let mut first = None;
+    let error = |line: &str| line.starts_with("error:");
+    let mut said = String::new();
     let lines = BufReader::new(stderr).split(b'\n');
     for line in lines.map_while(std::result::Result::ok) {
         let line = String::from_utf8_lossy(&line).into_owned();
-        eprintln!("{line}");
-        if !line.starts_with('[') {
-            first.get_or_insert(line);
+        // `eprintln` would end this thread where the log is gone, and `pw-cat` with it at its next line.
+        let _ = writeln!(std::io::stderr(), "{line}");
+        let first = said.is_empty() && !line.starts_with('[');
+        if first || (error(&line) && !error(&said)) {
+            said = line;
         }
     }
-    first.unwrap_or_default()
+    said
 }
 
 /// Why no more sound comes, by that line (`said`). If no sound had come at all, the person gets what it means, or else
@@ -124,7 +141,7 @@ fn cannot_run(e: std::io::Error) -> Error {
 /// The capture sources PipeWire offers, as (name, description): the name is what `audio.source`
 /// holds and `pw-cat --target` takes. Empty when `pw-dump` is missing or PipeWire is not running.
 pub fn sources() -> Vec<(String, String)> {
-    let dump = Command::new("pw-dump").stderr(Stdio::null()).output();
+    let dump = program::run(&mut Command::new("pw-dump"), None, true);
     dump.map(|out| parse_sources(&String::from_utf8_lossy(&out.stdout)))
         .unwrap_or_default()
 }
@@ -183,7 +200,6 @@ mod tests {
             let out = record(pw_cat(script), knows, None).output().unwrap();
             assert_eq!(out.stdout, b"raw sound", "{script}");
         }
-        assert_eq!(knows_raw(pw_cat("exit 1")), None);
         // What a new one is told has not changed.
         let told = record(Command::new("pw-cat"), true, Some("mic"));
         let told: Vec<_> = told.get_args().map(|arg| arg.to_str().unwrap()).collect();
@@ -191,6 +207,22 @@ mod tests {
             told.join(" "),
             "--record --raw --rate 16000 --channels 1 --format f32 --latency 20ms --target mic -"
         );
+    }
+
+    #[test]
+    fn a_pw_cat_without_an_answer_gets_the_option_and_one_that_knows_it_is_asked_no_more() {
+        let known = AtomicBool::new(false);
+        let raw = |script| wants_raw(pw_cat(script), &known);
+        // One that hangs is an answer that does not come: it holds nobody longer than the time limit.
+        for (script, given) in [
+            ("exit 1", true),
+            ("exec sleep 9", true),
+            (OLD, false),
+            (NEW, true),
+        ] {
+            assert_eq!(raw(script), given, "{script}");
+        }
+        assert!(raw(OLD), "asked again");
     }
 
     #[test]
@@ -206,6 +238,12 @@ mod tests {
             ),
             (false, off, "PipeWire does not answer: is it on?"),
             (false, "error: no room", "pw-cat: error: no room"),
+            // Another's line before its own, as from a broken LD_PRELOAD.
+            (
+                false,
+                "ERROR: ld.so: object\nerror: no room",
+                "pw-cat: error: no room",
+            ),
             (false, "[W] a warning", "pw-cat gave no sound and no reason"),
             (true, off, "Microphone stopped: is PipeWire on?"),
         ] {

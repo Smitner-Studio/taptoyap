@@ -14,16 +14,25 @@ const PINNED: [&str; 3] = [
     "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7", // Parakeet TDT 0.6B v3
 ];
 
-/// Refuse the model at `path` unless it is a pinned one or `own`, the checksum the person gave for
-/// a model of theirs. The Mac app takes pinned ones alone: it holds the microphone and may type,
-/// and any program of the person's can write the config.
-pub fn check(path: &Path, own: Option<&str>) -> Result<()> {
+/// Which models may be loaded: the pinned ones, and one more.
+#[derive(Default)]
+pub struct Checksum {
+    /// The checksum the person gave for a model of theirs.
+    pub own: Option<String>,
+    /// Take pinned ones alone, whatever `own` says. The Mac app does: it holds the microphone and may
+    /// type, and any program of the person's can write the config.
+    pub pinned_only: bool,
+}
+
+/// Refuse the model at `path` unless it is a pinned one or the person's `own`.
+pub fn check(path: &Path, allowed: &Checksum) -> Result<()> {
     let sum = sha256(path).map_err(|e| Error::new(format!("engine: {}: {e}", path.display())))?;
     let known = PINNED.contains(&sum.as_str());
-    if known || (!crate::signed_as_app() && own.is_some_and(|own| own.eq_ignore_ascii_case(&sum))) {
+    let own = allowed.own.as_ref();
+    if known || (!allowed.pinned_only && own.is_some_and(|own| own.eq_ignore_ascii_case(&sum))) {
         return Ok(());
     }
-    let why = if crate::signed_as_app() {
+    let why = if allowed.pinned_only {
         "the Mac app loads only the models it knows".to_string()
     } else {
         format!("if you trust it, set engine.model_sha256 = \"{sum}\"")
@@ -55,37 +64,36 @@ mod tests {
         let path = std::env::temp_dir().join(format!("taptoyap-model-{}", std::process::id()));
         std::fs::write(&path, "abc").unwrap();
         let sum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let refused = check(&path, None).unwrap_err().to_string();
+        let own = |sum: &str| Checksum {
+            own: Some(sum.to_string()),
+            pinned_only: false,
+        };
+        let refused = check(&path, &Checksum::default()).unwrap_err().to_string();
         assert!(refused.contains(sum), "{refused}");
-        assert!(check(&path, Some(PINNED[0])).is_err());
-        check(&path, Some(&sum.to_uppercase())).unwrap();
+        assert!(check(&path, &own(PINNED[0])).is_err());
+        check(&path, &own(&sum.to_uppercase())).unwrap();
+        let pinned_only = Checksum {
+            pinned_only: true,
+            ..own(sum)
+        };
+        assert!(check(&path, &pinned_only).is_err());
         // One changed byte and the same checksum no longer passes.
         std::fs::write(&path, "abd").unwrap();
-        assert!(check(&path, Some(sum)).is_err());
-        // The engine asks before it loads: transcribe.cpp never sees the file.
-        let mut cfg = crate::config::Config::default();
-        cfg.engine.model = Some(path.display().to_string());
-        let refused = crate::transcribe::build(&cfg).err().unwrap().to_string();
-        assert!(
-            refused.contains("not a model this version knows"),
-            "{refused}"
-        );
+        assert!(check(&path, &own(sum)).is_err());
         std::fs::remove_file(&path).unwrap();
-        assert!(check(&path, Some(sum)).is_err(), "no file");
+        assert!(check(&path, &own(sum)).is_err(), "no file");
     }
 
     #[test]
     fn the_pinned_checksums_are_the_ones_nix_fetches_and_the_readme_names() {
-        let read =
-            |f| std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(f)).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read = |f| std::fs::read_to_string(root.join(f)).unwrap();
         let nix = read("nix/models.nix");
         for sum in PINNED {
             assert!(nix.contains(&format!("sha256 = \"{sum}\"")), "{sum}");
         }
         assert_eq!(nix.matches("sha256 = \"").count(), PINNED.len());
-        // Whisper and Cohere, which its install text fetches.
-        for sum in &PINNED[..2] {
-            assert!(read("README.md").contains(sum), "{sum}");
-        }
+        let readme = read("README.md");
+        assert!(PINNED.iter().all(|sum| readme.contains(sum)));
     }
 }

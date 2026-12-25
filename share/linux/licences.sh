@@ -10,7 +10,7 @@ trap 'rm -rf "${work:?}"' EXIT
 
 # `-e normal` leaves out what only builds or tests the program.
 cargo tree --locked -e normal --target "$target" --prefix none -f '{p}' |
-  awk '$1 != "taptoyap" { sub(/^v/, "", $2); print $1 " " $2 }' | sort -u > "$work/built"
+  awk '$1 !~ /^taptoyap/ { sub(/^v/, "", $2); print $1 " " $2 }' | sort -u > "$work/built"
 cargo metadata --locked --format-version 1 --filter-platform "$target" |
   jq -r '.packages[] | [.name + " " + .version, .manifest_path, .license // "see its files",
     (.authors | join(", ") | if . == "" then "Its authors" else . end), .repository // ""] | @tsv' \

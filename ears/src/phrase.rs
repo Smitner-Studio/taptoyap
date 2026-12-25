@@ -24,7 +24,7 @@
 //! words between long ones make it) not 20 dB or more under the yap's own words. Breath, clicks and
 //! a television that far under do not hold the yap open; sound within 20 dB does, until a tap.
 
-use crate::capture::SAMPLE_RATE;
+use crate::SAMPLE_RATE;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ const SPEECH_MIN_DB: f32 = -55.0;
 const PAUSE_FRAMES: usize = 400 / 20;
 /// The pop-up's phrase goes on over a longer pause: a quiet word between two pauses is no phrase of its own
 /// and would never be seen.
-const SHOWN_PAUSE_FRAMES: usize = 800 / 20;
+const SHOWN_PAUSE: Duration = Duration::from_millis(800);
 /// Non-speech frames bridged inside a run (the dips between syllables).
 const RUN_GAP: usize = 2;
 /// Audio kept from before the first speech, so an onset is not clipped.
@@ -69,21 +69,52 @@ const ROOM_AFTER: usize = 200 / 20;
 const ROOM_FRAMES: usize = 100;
 /// Speech this far under the yap's own words is not the speaker (breath is 25 dB or more under).
 const NEAR_WORDS_DB: f32 = 20.0;
+/// An engine that reads a yap in parts gets one once this much was said, at the next pause of half a second. Measured with
+/// Cohere on 307 speeches: no more wrong words than read at once. A cut can put a full stop where none belongs: 1.0 wrong
+/// sentence ends in 100 words, read at once 0.9, in parts from 10 s on 1.5.
+const PART: usize = SAMPLE_RATE as usize * 20;
+const PART_PAUSE: usize = SAMPLE_RATE as usize / 2;
+/// Nor is a part longer than this without such a pause: the library cuts a longer sound itself, in its quietest place.
+pub const PART_MOST: usize = SAMPLE_RATE as usize * 35;
+/// Less talking than this is not read by itself, neither a part nor the end: for a mere word Cohere can add a "Thank you.".
+const PART_LEAST: usize = SAMPLE_RATE as usize * 2;
 /// The mean of the yap's word levels is a plain average of its first frames, then slower.
 const WORDS_DB_FRAMES: usize = 50;
 
+/// Where in the sound of a yap that is over there is something to read.
+#[derive(Default)]
+pub struct Spans {
+    /// The phrases, in order.
+    pub speech: Vec<Range<usize>>,
+    /// The parts to read as they are, each with a phrase in it, from the start on without a gap.
+    pub parts: Vec<Range<usize>>,
+    /// Where they end: what follows is cut by the engine as it needs, or is the quiet room (`left` is empty).
+    pub rest: usize,
+}
+
+impl Spans {
+    /// The phrases after the parts, by their place in the sound that is left there.
+    pub fn left(&self) -> Vec<Range<usize>> {
+        let late = self.speech.iter().filter(|phrase| phrase.end > self.rest);
+        late.map(|phrase| phrase.start.max(self.rest) - self.rest..phrase.end - self.rest)
+            .collect()
+    }
+}
+
 /// One yap's audio, judged: the phrases sealed so far, the open piece, and how long it has been
-/// quiet.
+/// quiet. A phrase is told as its place in all that was pushed, in samples.
 #[derive(Default)]
 pub struct Phrases {
-    /// Whether this judges for the pop-up.
-    shown: bool,
+    /// The pause that ends a phrase, in frames, if this judges what is shown while the yap runs.
+    shown: Option<usize>,
     /// Every sealed piece that holds words, in order.
-    sealed: Vec<Vec<f32>>,
-    /// Where each of them lies in all that was pushed, `heard` samples so far.
-    places: Vec<Range<usize>>,
-    heard: usize,
+    sealed: Vec<Range<usize>>,
+    /// The open piece: the last of the `heard` samples judged so far.
     piece: Vec<f32>,
+    heard: usize,
+    /// The parts that are over, each with `PART_LEAST` of talking in it, and where the next one begins.
+    parts: Vec<Range<usize>>,
+    from: usize,
     /// Per 20 ms frame of `piece`: its level and whether it was speech.
     frames: Vec<(f32, bool, bool)>,
     partial: Vec<f32>,
@@ -97,6 +128,10 @@ pub struct Phrases {
     any_speech: bool,
     /// Frames since the speaker last talked (since the start, if never).
     quiet: usize,
+    /// The end of the last frame that stood out of the room as speech does, however faint: a soft word may be there.
+    sounded: usize,
+    /// Where the frames begin in which the speaker talked.
+    talk: Vec<usize>,
     /// Mean level of the yap's words, in dB, and how many frames have moved it.
     words_db: Option<f32>,
     words_n: usize,
@@ -108,8 +143,13 @@ pub struct Phrases {
 impl Phrases {
     /// The judge of what the pop-up shows.
     pub fn shown() -> Phrases {
+        Phrases::shown_after(SHOWN_PAUSE)
+    }
+
+    /// The same judge for an app that ends its phrases after a `pause` of its own.
+    pub fn shown_after(pause: Duration) -> Phrases {
         Phrases {
-            shown: true,
+            shown: Some(pause.as_millis() as usize / 20),
             ..Default::default()
         }
     }
@@ -130,10 +170,12 @@ impl Phrases {
             self.piece.extend_from_slice(frame);
             self.heard += FRAME;
             let loud = !deaf && level >= SPEECH_MIN_DB;
-            let voiced = loud
-                && over >= VOICE_OVER_FLOOR_DB
-                && (!self.shown || self.clear(level, over))
-                && voiced(&self.piece[self.piece.len().saturating_sub(VOICING_WINDOW)..]);
+            let tail = self.piece.len().saturating_sub(VOICING_WINDOW);
+            let tone = over >= VOICE_OVER_FLOOR_DB && voiced(&self.piece[tail..]);
+            if tone || over >= SPEECH_OVER_FLOOR_DB {
+                self.sounded = self.heard;
+            }
+            let voiced = loud && tone && (self.shown.is_none() || self.clear(level, over));
             let speech = voiced || (loud && over >= SPEECH_OVER_FLOOR_DB);
             self.frames.push((level, speech, voiced));
             self.count(speech, voiced);
@@ -145,6 +187,9 @@ impl Phrases {
             } else {
                 self.quiet + 1
             };
+            if self.quiet == 0 {
+                self.talk.push(self.heard - FRAME);
+            }
             if !self.any_speech && self.piece.len() > PREROLL {
                 // Still no speech: keep only the pre-roll.
                 let cut = self.piece.len() - PREROLL;
@@ -158,30 +203,43 @@ impl Phrases {
             } else {
                 self.quiet_run
             };
-            let pause = if self.shown {
-                SHOWN_PAUSE_FRAMES
-            } else {
-                PAUSE_FRAMES
-            };
+            let pause = self.shown.unwrap_or(PAUSE_FRAMES);
             if self.any_speech && !speech && paused >= pause {
                 self.seal();
             } else if self.piece.len() >= MAX_PIECE {
                 self.cut_quietest();
             }
+            self.cut_part();
         }
         partial.drain(..whole);
         self.partial = partial;
     }
 
+    /// How many samples were pushed.
+    pub fn pushed(&self) -> usize {
+        self.heard + self.partial.len()
+    }
+
+    /// How many of them, the last ones, may be in a phrase still to come.
+    pub fn loose(&self) -> usize {
+        self.piece.len() + self.partial.len()
+    }
+
     /// The phrases sealed so far.
-    pub fn sealed(&self) -> &[Vec<f32>] {
+    pub fn sealed(&self) -> &[Range<usize>] {
         &self.sealed
     }
 
     /// The open piece up to its last word, if it holds words (for a tentative guess): the very sound that
     /// is sealed if nothing more is said.
-    pub fn open(&self) -> Option<&[f32]> {
-        self.words().then(|| &self.piece[..self.spoken()])
+    pub fn open(&self) -> Option<Range<usize>> {
+        self.words().then(|| self.kept())
+    }
+
+    /// Where the kept part of the open piece lies (`spoken`).
+    fn kept(&self) -> Range<usize> {
+        let start = self.heard - self.piece.len();
+        start..start + self.spoken()
     }
 
     /// Whether nothing has been said since the end of `open`.
@@ -206,26 +264,78 @@ impl Phrases {
 
     /// The yap's speech for the final reading: every phrase, the open piece last if it holds
     /// words. The quiet before the first word and the quiet that ended the yap are in none.
-    pub fn speech(&mut self) -> Vec<Vec<f32>> {
+    fn speech(&mut self) -> Vec<Range<usize>> {
         self.seal();
         std::mem::take(&mut self.sealed)
     }
 
-    /// Where the phrases of `speech` lie in all that was pushed.
-    pub fn places(&self) -> &[Range<usize>] {
-        &self.places
+    /// The parts that are over, for an engine that reads them while the yap goes on.
+    pub fn parts(&self) -> &[Range<usize>] {
+        &self.parts
+    }
+
+    /// The yap is over: where in it to read. If nothing but the room was heard after the last cut, the parts are all there
+    /// is, and what was read of them stands. Else the end goes to the engine together with the parts before it, until there is
+    /// enough speech in it and its first phrase fits into one piece with the quiet around it. So all of the sound is read
+    /// that is read of a yap without parts: a soft last word, no speech to this judge, too.
+    pub fn ended(&mut self) -> Spans {
+        let (speech, end) = (self.speech(), self.pushed());
+        let (mut parts, mut rest) = (std::mem::take(&mut self.parts), self.from);
+        while let Some(last) = parts.last() {
+            let late: Vec<_> = speech.iter().filter(|p| p.end > rest).collect();
+            if late.is_empty() && self.sounded <= rest {
+                break;
+            }
+            let first = late.get(1).map_or(end, |second| second.start) - rest;
+            let enough = !late.is_empty() && self.talked(rest..end) >= PART_LEAST;
+            if enough && first <= PART_MOST {
+                break;
+            }
+            rest = last.start;
+            parts.pop();
+        }
+        Spans {
+            speech,
+            parts,
+            rest,
+        }
+    }
+
+    /// End a part, if it is time (`PART`): in the middle of the pause, or without one where the open phrase begins. After
+    /// `PART_MOST` with less talking than `PART_LEAST` there is no more part: the rest is read when the yap is over.
+    fn cut_part(&mut self) {
+        let len = self.heard - self.from;
+        let last = self.sealed.last().filter(|p| p.end > self.from);
+        let Some(last) = last.filter(|_| (PART..=PART_MOST).contains(&len)) else {
+            return;
+        };
+        // A phrase is kept with `TALKING_RUN` of the pause behind it.
+        let pause = (self.heard + TALKING_RUN * FRAME - last.end).min(self.quiet * FRAME);
+        let cut = if pause >= PART_PAUSE && !self.words() {
+            self.heard - pause / 2
+        } else if len + FRAME > PART_MOST {
+            self.heard - self.piece.len()
+        } else {
+            return;
+        };
+        if self.talked(self.from..cut) >= PART_LEAST {
+            self.parts.push(self.from..cut);
+            self.from = cut;
+        }
+    }
+
+    /// For how long the speaker talked there. A phrase can be much longer: noise before a word is in it.
+    fn talked(&self, span: Range<usize>) -> usize {
+        let frames = self.talk.iter().filter(|&&at| span.contains(&at));
+        frames.count() * FRAME
     }
 
     /// Close the open piece: kept as a phrase if it holds words, else dropped. Starts a new piece.
     fn seal(&mut self) {
-        let (words, spoken) = (self.words(), self.spoken());
-        let start = self.heard - self.piece.len();
-        let mut piece = std::mem::take(&mut self.piece);
-        if words {
-            piece.truncate(spoken);
-            self.places.push(start..start + spoken);
-            self.sealed.push(piece);
+        if self.words() {
+            self.sealed.push(self.kept());
         }
+        self.piece.clear();
         self.frames.clear();
         self.clear_counts();
     }
@@ -245,12 +355,11 @@ impl Phrases {
                     .map(|i| i + 1)
             })
             .unwrap_or(self.frames.len());
-        let start = self.heard - self.piece.len();
-        let rest = self.piece.split_off(at * FRAME);
+        let start = self.kept().start;
+        self.piece.drain(..at * FRAME);
         let rest_frames = self.frames.split_off(at);
-        let mut first = std::mem::replace(&mut self.piece, rest);
         let words = self.words();
-        first.truncate(self.spoken());
+        let first = start..start + self.spoken();
         self.frames = rest_frames;
         self.clear_counts();
         for i in 0..self.frames.len() {
@@ -258,7 +367,6 @@ impl Phrases {
             self.count(speech, voiced);
         }
         if words {
-            self.places.push(start..start + first.len());
             self.sealed.push(first);
         }
     }
@@ -292,7 +400,7 @@ impl Phrases {
     /// any kind (40 ms of it): many a last word ends without a pitch, and a wrong word there is typed only if the
     /// final reading fails.
     fn spoken(&self) -> usize {
-        let (least, least_voiced) = if self.shown {
+        let (least, least_voiced) = if self.shown.is_some() {
             (SHOWN_END_RUN, 0)
         } else {
             (TALKING_RUN, WORDS_VOICED)
@@ -405,7 +513,8 @@ fn voiced(audio: &[f32]) -> bool {
     })
 }
 
-pub(crate) fn db(frame: &[f32]) -> f32 {
+/// The level of some sound, in dBFS.
+pub fn db(frame: &[f32]) -> f32 {
     let mean = frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
     10.0 * mean.max(1e-12).log10()
 }
@@ -503,8 +612,10 @@ mod tests {
         );
         let sealed = seg.sealed();
         assert_eq!(sealed.len(), 2, "two phrases, each sealed at its pause");
-        assert!(sealed[0].len() >= 900 * MS);
-        assert!(sealed[0].len() < 1900 * MS);
+        // Each lies where it was said, with less than the pause after it.
+        assert!(sealed[0].start <= 300 * MS && (1200 * MS..2000 * MS).contains(&sealed[0].end));
+        assert!((1200 * MS..=2000 * MS).contains(&sealed[1].start));
+        assert!((2500 * MS..3500 * MS).contains(&sealed[1].end));
     }
 
     #[test]
@@ -791,15 +902,82 @@ mod tests {
         assert_eq!(seen.sealed().len(), 2);
     }
 
-    #[test]
-    fn a_phrase_lies_where_its_place_says_also_one_cut_at_8_s() {
-        let sound = [room(300), voice(1500), room(2000), voice(9000), room(3000)].concat();
+    /// How a yap is read, once it is seen that the parts and what is left are all of it, and that no part is next to no speech.
+    fn ended(sound: &[Vec<f32>]) -> Spans {
         let mut seg = Phrases::default();
-        seg.push(&sound, false);
-        let speech = seg.speech();
-        assert_eq!((speech.len(), seg.places().len()), (3, 3));
-        for (phrase, place) in speech.iter().zip(seg.places()) {
-            assert!(*phrase == sound[place.clone()]);
+        run(&mut seg, sound);
+        let spans = seg.ended();
+        let mut from = 0;
+        for part in &spans.parts {
+            assert_eq!(part.start, from);
+            assert!(part.len() <= PART_MOST);
+            assert!(seg.talked(part.clone()) >= PART_LEAST);
+            from = part.end;
+        }
+        assert_eq!(spans.rest, from);
+        assert!(!spans.left().is_empty() || seg.sounded <= from);
+        spans
+    }
+
+    #[test]
+    fn a_part_ends_in_the_first_pause_of_half_a_second_after_20_s() {
+        let talk = |ms: usize| [voice(ms), room(700), voice(ms), room(300)].concat();
+        // Pauses of 0.7 s at 3, 10.2, 17.4, 24.6, 31.8, 39 and 46.2 s, and shorter ones between.
+        let both = [talk(2600), talk(3600)].concat();
+        let yap = [room(400), both.clone(), both.clone(), both, talk(2600)];
+        let parts = ended(&yap).parts;
+        let ends: Vec<usize> = parts.iter().map(|part| part.end / MS).collect();
+        assert_eq!(ends.len(), 2, "{ends:?}");
+        assert!((24_600..25_300).contains(&ends[0]), "{ends:?}");
+        assert!((46_200..46_900).contains(&ends[1]), "{ends:?}");
+    }
+
+    #[test]
+    fn a_part_is_never_too_long_and_none_ends_after_a_very_long_quiet() {
+        let quiet = |seconds: usize| room(seconds * 1000);
+        assert_eq!(ended(&[room(300), talk(80), quiet(1)]).parts.len(), 2);
+        // Somebody thinks for a long time before the first word, in the middle, and at the end.
+        let yap = [quiet(80), voice(3000), quiet(80), voice(3000), quiet(80)];
+        assert!(ended(&yap).parts.is_empty());
+        let said = [room(300), talk(11)].concat();
+        let yap = [said.clone(), quiet(25), voice(3000), room(400)];
+        assert_eq!(ended(&yap).parts.len(), 1);
+        // Too long for one piece with the phrase behind it: the phrases before it take their share.
+        let yap = [said, quiet(40), voice(3000), room(400)];
+        assert!(ended(&yap).parts.is_empty());
+    }
+
+    #[test]
+    fn a_word_after_20_s_of_thinking_is_read_with_what_follows() {
+        let word = [room(20_000), voice(300), room(900)].concat();
+        let spans = ended(&[word, voice(6000), room(900), voice(4000), room(400)]);
+        assert_eq!(spans.parts.len(), 1);
+        assert!(spans.rest > 27_200 * MS, "{} ms", spans.rest / MS);
+    }
+
+    #[test]
+    fn noise_before_a_word_is_no_talking_though_it_is_in_the_phrase() {
+        let word = [clicks(3000), voice(700)].concat();
+        let said = [room(300), talk(18)].concat();
+        assert!(ended(&[said, word, room(400)]).parts.is_empty());
+        let word = [room(300), clicks(20_000), voice(700), room(900)].concat();
+        let spans = ended(&[word, voice(6000), room(900), voice(4000), room(400)]);
+        assert_eq!(spans.parts.len(), 1);
+        assert!(spans.rest > 27_900 * MS, "{} ms", spans.rest / MS);
+    }
+
+    #[test]
+    fn next_to_no_speech_after_the_last_cut_is_read_with_the_part_before() {
+        let said = [room(300), talk(18), room(2000)].concat();
+        for (last, count) in [
+            (room(3000), 1),
+            (tone(140, 0.002), 0),
+            (tone(140, 0.009), 0),
+            (voice(300), 0),
+            (voice(4000), 1),
+        ] {
+            let spans = ended(&[said.clone(), last, room(400)]);
+            assert_eq!(spans.parts.len(), count);
         }
     }
 
@@ -807,10 +985,19 @@ mod tests {
     fn the_open_piece_in_a_pause_is_the_sound_that_is_sealed() {
         let mut seg = Phrases::shown();
         run(&mut seg, &[room(300), voice(900), room(200)]);
-        let open = seg.open().unwrap().to_vec();
+        let open = seg.open().unwrap();
         assert!(seg.paused());
         run(&mut seg, &[room(900)]);
         assert_eq!(seg.sealed(), [open]);
+    }
+
+    #[test]
+    fn a_shown_phrase_ends_after_the_pause_the_app_names() {
+        for (pause, count) in [(500, 1), (700, 0)] {
+            let mut seg = Phrases::shown_after(Duration::from_millis(pause));
+            run(&mut seg, &[room(300), voice(900), room(600)]);
+            assert_eq!(seg.sealed().len(), count, "{pause}");
+        }
     }
 
     #[test]

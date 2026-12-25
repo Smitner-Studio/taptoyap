@@ -1,4 +1,4 @@
-//! Opt-in live check of the real desk (wl-copy, wl-paste, wtype, the compositor): types a text
+//! Opt-in live check of the real desk (wl-copy, wl-paste, the paste key, the compositor): types a text
 //! into whatever window has focus on the running Wayland session and checks the words stay on
 //! the clipboard. Run it on an agent screen with a text field focused:
 //! `cargo test --test live_typing -- --ignored`, then read the window.

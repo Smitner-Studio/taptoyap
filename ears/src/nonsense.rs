@@ -2,7 +2,7 @@
 //! room, or write what no language has. Each sign lies far from real speech: none shows in Cohere's
 //! readings of 510 public recordings of people speaking (the fastest speaker says 4.6 words a second).
 
-use crate::capture::SAMPLE_RATE;
+use crate::SAMPLE_RATE;
 
 /// Nobody says this many words a second.
 const TOO_FAST: f32 = 8.0;
@@ -10,9 +10,25 @@ const TOO_FAST: f32 = 8.0;
 const PHRASE: usize = 8;
 const TIMES: usize = 4;
 const LOOP: usize = 16;
+/// One word in fewer than this many holds a half character: the model's bytes were not text. A single one in a
+/// longer text is a slip, and stays to be seen where it is.
+const BROKEN: usize = 20;
 
 /// `samples` is how much sound the text was read from.
 pub fn is_nonsense(text: &str, samples: usize) -> bool {
+    is_broken(text) || is_unsayable(text, samples)
+}
+
+/// Whether too much of a whole text is no text.
+pub fn is_broken(text: &str) -> bool {
+    let half = |w: &&str| w.contains(char::REPLACEMENT_CHARACTER);
+    let spoken = |w: &&str| w.contains(char::is_alphanumeric);
+    let words = text.split_whitespace();
+    words.clone().filter(half).count() * BROKEN > words.filter(spoken).count()
+}
+
+/// Whether nobody says this in the time of `samples`: too many words, or a loop.
+pub fn is_unsayable(text: &str, samples: usize) -> bool {
     let words: Vec<String> = text
         .split_whitespace()
         .map(|w| {
@@ -24,9 +40,7 @@ pub fn is_nonsense(text: &str, samples: usize) -> bool {
         .map(|w| w.to_lowercase())
         .collect();
     let secs = samples as f32 / SAMPLE_RATE as f32;
-    // A half character: the model's bytes were not text.
-    text.contains(char::REPLACEMENT_CHARACTER)
-        || (words.len() >= 10 && words.len() as f32 > TOO_FAST * secs)
+    (words.len() >= 10 && words.len() as f32 > TOO_FAST * secs)
         || (1..=PHRASE).any(|n| loops(&words, n))
 }
 
@@ -59,6 +73,14 @@ mod tests {
         }
         // The loop is one however much sound there was.
         assert!(is_nonsense(&stuck, secs(30.0)));
+    }
+
+    #[test]
+    fn one_broken_character_does_not_condemn_a_good_minute_and_many_do() {
+        let good = "We met at the caf\u{e9} by the river and talked about the garden ".repeat(3);
+        let slip = good.replacen('\u{e9}', "\u{fffd}", 1);
+        assert!(!is_nonsense(&slip, secs(15.0)));
+        assert!(is_nonsense(&good.replace('\u{e9}', "\u{fffd}"), secs(15.0)));
     }
 
     #[test]

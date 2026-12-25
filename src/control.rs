@@ -359,10 +359,12 @@ fn request_within(path: &Path, cmd: Command, within: Duration) -> Result<Option<
         return Ok(None);
     };
     conn.set_read_timeout(Some(within))?;
-    writeln!(conn, "{cmd}")?;
     let mut line = String::new();
-    match BufReader::new(conn).read_line(&mut line) {
+    let asked = writeln!(conn, "{cmd}");
+    match asked.and_then(|()| BufReader::new(conn).read_line(&mut line)) {
+        Ok(0) => return Ok(None),
         Ok(_) => {}
+        Err(e) if gone(&e) => return Ok(None),
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
             return Err(Error::new(format!(
                 "taptoyap did not answer within {} s",
@@ -377,6 +379,12 @@ fn request_within(path: &Path, cmd: Command, within: Duration) -> Result<Option<
         None if line.starts_with("ok ") => Ok(Some(line.to_string())),
         None => Err(Error::new(format!("bad reply {line:?}"))),
     }
+}
+
+/// The instance left with the question unanswered, as one that quits does: there is none any more.
+fn gone(e: &std::io::Error) -> bool {
+    use ErrorKind::{BrokenPipe, ConnectionReset};
+    matches!(e.kind(), BrokenPipe | ConnectionReset)
 }
 
 /// How `taptoyap open` got Tap to Yap in front of the person.
@@ -414,10 +422,13 @@ pub fn open(
 /// The instance finds the connection closed when it writes its reply and drops it. Does nothing
 /// when no instance listens at `path`.
 pub fn send(path: &Path, cmd: Command) -> Result<()> {
-    if let Some(mut conn) = connect(path)? {
-        writeln!(conn, "{cmd}")?;
+    let Some(mut conn) = connect(path)? else {
+        return Ok(());
+    };
+    match writeln!(conn, "{cmd}") {
+        Err(e) if !gone(&e) => Err(e.into()),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -569,6 +580,23 @@ mod tests {
             "waited too long"
         );
         drop(held.join().unwrap());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// One that quits while it is asked. Another test that starts a program can hold a dropped listener open for a
+    /// moment, so the test after this one meets the same.
+    #[test]
+    fn an_instance_that_leaves_without_an_answer_is_none() {
+        let path = std::env::temp_dir().join(format!("taptoyap-left-{}.sock", std::process::id()));
+        let listener = bind(&path).unwrap();
+        let leaves = std::thread::spawn(move || {
+            for _ in 0..2 {
+                drop(listener.accept().unwrap());
+            }
+        });
+        assert_eq!(request(&path, Command::Toggle).unwrap(), None);
+        send(&path, Command::TapDown(1)).unwrap();
+        leaves.join().unwrap();
         let _ = std::fs::remove_file(&path);
     }
 

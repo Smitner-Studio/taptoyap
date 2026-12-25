@@ -134,6 +134,19 @@ impl Card {
         self.notice.as_deref().filter(|_| calm)
     }
 
+    /// What the small card shows alone: beside its meter and timer a sentence has no room.
+    fn alone(&self) -> Option<&str> {
+        self.failure.as_deref().or(self.at_meter())
+    }
+
+    /// What is told, a failure in red.
+    fn sentence(&self, text: &str) -> gpui::Div {
+        match &self.failure {
+            Some(_) => told(text, ALARM_TEXT),
+            None => lemon(text),
+        }
+    }
+
     /// A new yap: no words, the timer at zero, the lemon asleep again.
     pub fn reset(&mut self) {
         self.notice = None;
@@ -275,8 +288,7 @@ impl Card {
         self.lay(window, width, free);
         match self.says() {
             Some(_) if self.at_meter().is_some() => div().h(px(LINE_HEIGHT)),
-            Some(text) if self.failure.is_some() => told(text, ALARM_TEXT),
-            Some(text) => lemon(text),
+            Some(text) => self.sentence(text),
             None => self.line(window, width),
         }
     }
@@ -346,9 +358,8 @@ impl Card {
             .font_family(font(window).family)
             .text_size(px(13.))
             .text_color(rgb(TEXT))
-            .map(|card| match self.at_meter() {
-                // The meter alone has no room for a sentence.
-                Some(text) => card.child(lemon(text).flex_1()),
+            .map(|card| match self.alone() {
+                Some(text) => card.child(self.sentence(text).flex_1()),
                 None => card
                     .child(self.meter(&MINIMAL_BARS))
                     .child(self.timer())
@@ -590,10 +601,12 @@ mod tests {
         let mut c = card();
         c.notice(Some("Voice goes to box.lan".into()));
         assert_eq!(c.at_meter(), None, "the meter shows that they are heard");
+        assert_eq!(c.alone(), None);
         assert!(c.settle(), "it moves there");
         assert_eq!(c.at_meter(), Some("Voice goes to box.lan"));
         c.failure(Some("Silent".into()));
         assert_eq!((c.at_meter(), c.says()), (None, Some("Silent")));
+        assert_eq!(c.alone(), Some("Silent"), "the small card's row is its own");
         c.failure(None);
         assert_eq!(c.at_meter(), Some("Voice goes to box.lan"));
         c.reset();

@@ -62,7 +62,7 @@ tasks:
   lint:
     desc: "Check Rust and Nix formatting, run clippy with warnings as errors, fail on a dependency whose licence is not on the allowlist in deny.toml or that does not come from crates.io, validate the desktop file, and audit Cargo.lock offline against the pinned RustSec advisory database (its date is printed) - task lint"
     cmds:
-      - cargo fmt --check
+      - cargo fmt --all --check
       - set -o pipefail; git ls-files -z '*.nix' | xargs -0 -r nixfmt --check
       - cargo clippy --locked --all-targets -- -D warnings
       - set -o pipefail; git ls-files -z '*.sh' | xargs -0 -r shellcheck
@@ -94,6 +94,22 @@ tasks:
     platforms: [linux]
     cmds:
       - nix develop .#check -c bash nix/check/red.sh
+
+  ears-android:
+    desc: "x86-64 Linux: build the ears crate and its tests for a 64-bit Android phone, C++ and all, without running them; fetches Google's NDK (784 MB) into target/ unless ANDROID_NDK names one - task ears-android"
+    platforms: [linux/amd64]
+    cmds:
+      - nix develop .#android -c bash ears/android.sh
+
+  ears-android-check:
+    desc: "Linux: check that all Rust of the ears, tests too, compiles for a 64-bit Android phone; the C++ is left out and nothing is linked, so no NDK is fetched - task ears-android-check"
+    platforms: [linux]
+    env:
+      # The library's build takes what is in this folder for its C++, already built.
+      TRANSCRIBE_DIR: "{{.TASKFILE_DIR}}/target/no-cpp"
+    cmds:
+      - mkdir -p "$TRANSCRIBE_DIR/lib" && echo '{}' > "$TRANSCRIBE_DIR/lib/transcribe-link.json"
+      - nix develop .#android -c cargo check --locked --all-targets -p taptoyap-ears --target aarch64-linux-android
 
   size:
     desc: "Print the repo's size (Rust lines, direct and locked crates) so every merge sees its growth - task size"

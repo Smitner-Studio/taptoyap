@@ -1,6 +1,11 @@
+[workspace]
+members = ["ears"]
+# So that a plain `cargo test` or `cargo clippy` here takes both.
+default-members = [".", "ears"]
+
 [package]
 name = "taptoyap"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.100"
 description = "Tap your earbud and yap; your words land in any app"
@@ -12,8 +17,6 @@ publish = false
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
-# The checksum of a model file, taken before it is loaded; in the lock already, through GPUI.
-sha2 = { version = "0.11", default-features = false }
 # The pop-up: a layer-shell overlay drawn by GPUI (the one UI toolkit: pop-up and settings window).
 gpui = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland"] }
@@ -23,10 +26,9 @@ image = { version = "0.25", default-features = false }
 libc = "0.2"
 gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component"] }
 
-# transcribe.cpp (the library Hex and Handy run their models through); its -sys crate builds the
-# C++ with cmake. The GPU backend compiled in is for Whisper; Parakeet stays on the CPU.
+# Speech to words: the judge of speech and the local engines, with this system's graphics chip.
 [target.'cfg(target_os = "linux")'.dependencies]
-transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["vulkan"] }
+taptoyap-ears = { path = "ears", features = ["vulkan"] }
 # The tray: StatusNotifierItem over D-Bus. async-io because GPUI already brings that runtime.
 ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
 # The clipboard offer for a paste, served here so a read can be counted (data-control, the wlr
@@ -34,13 +36,16 @@ ksni = { version = "0.3.9", default-features = false, features = ["async-io", "b
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
+# The virtual keyboard's protocol, which none of them has, written from src/typing/virtual-keyboard.xml. In the lock
+# already: it writes those of the crates above.
+wayland-scanner = "0.31"
 # The paste key where the compositor has no virtual keyboard (GNOME, KDE): the desktop's own
 # remote-input permission, and KWin's focused window, over the D-Bus the tray already runs on. In the lock already, through
 # GPUI (the remote_desktop module imports a type from screencast, so both features are on).
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["metal"] }
+taptoyap-ears = { path = "ears", features = ["metal"] }
 # Shaders compiled at run time: compiling them in the build needs Xcode's `metal`.
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
 objc2 = "0.6"
@@ -58,10 +63,13 @@ objc2-media-player = { version = "0.3", default-features = false, features = ["s
 
 # Three restriction lints, picked one by one (never the whole group): an unsafe block says why it
 # is safe, and no debug print or placeholder reaches main.
-[lints.clippy]
+[workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
 dbg_macro = "deny"
 todo = "deny"
+
+[lints]
+workspace = true
 
 [profile.release]
 strip = true

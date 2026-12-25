@@ -291,6 +291,15 @@ impl Popup {
     /// Say how the ended yap's words stand. A yap that is listening again has the card, so the
     /// last one's news is left to the sound and the journal.
     fn paste(&mut self, paste: Paste, now: Instant) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Paste::Unpasted(say) = &paste
+            && !super::overlay()
+        {
+            // The pop-up would take the keyboard just when the person presses Ctrl+V.
+            self.waiting = false;
+            crate::notify::tell(say);
+            return false;
+        }
         if self.state == State::Listening {
             return false;
         }
@@ -305,15 +314,11 @@ impl Popup {
                 // A card that leaves fades as it is: the meter does not come back for it.
                 self.shown() && self.card.notice(None)
             }
-            Paste::Unpasted | Paste::Refused(_) => {
+            Paste::Unpasted(say) => {
                 self.waiting = false;
                 self.unpasted_until = Some(now + UNPASTED_SHOWN);
-                let why = match paste {
-                    Paste::Refused(why) => why,
-                    _ => unpasted(),
-                };
                 self.card.notice(None);
-                self.card.failure(Some(why.into()))
+                self.card.failure(Some(say))
             }
         }
     }
@@ -389,6 +394,9 @@ impl Popup {
                 }
                 Event::Unheard(say) => {
                     if super::overlay() {
+                        if !self.shown() {
+                            self.card.reset();
+                        }
                         self.unheard_until = Some(now + UNHEARD_SHOWN);
                         dirty |= self.card.notice(Some(say.into()));
                     } else {
@@ -417,7 +425,8 @@ impl Popup {
             self.pasting_until = None;
         }
         // Leaving only once the yap has been handed over lets the words arrive: the core ends a yap within a bound of its own, so there is no timer here.
-        if self.quitting && !self.shown() {
+        // While it is read an ordinary window (GNOME) shows no more.
+        if self.quitting && self.state != State::Finishing && !self.shown() {
             if !super::overlay() {
                 self.close(cx);
             }
@@ -460,13 +469,6 @@ impl Popup {
         }
     }
 }
-
-#[cfg(target_os = "linux")]
-fn unpasted() -> &'static str {
-    "Went nowhere! Paste it from your clipboard."
-}
-#[cfg(target_os = "macos")]
-use crate::macos::not_typed as unpasted;
 
 /// What the pop-up says of a server that gets the yap: its voice from the start, when there are no
 /// words to show, or its words once it is over, when they go to be tidied.
@@ -595,11 +597,9 @@ mod tests {
     }
 
     #[test]
-    fn each_notice_names_the_app_the_server_or_where_the_words_are() {
+    fn words_that_wait_name_their_app() {
         assert_eq!(waiting("firefox"), "Go back to firefox");
         assert_eq!(waiting(""), "Go back to your app");
-        #[cfg(target_os = "linux")]
-        assert_eq!(unpasted(), "Went nowhere! Paste it from your clipboard.");
     }
 
     #[test]

@@ -1,11 +1,12 @@
 //! The server engine: the whole yap in one OpenAI-compatible transcription request at the end
 //! (`POST {url}/audio/transcriptions`, a WAV file in a multipart form). A server is too slow and
-//! too far to read phrases for a pop-up, so this engine previews nothing and reads the yap whole.
+//! too far to read phrases for a pop-up, so this engine hears none of them and reads the yap whole.
 
 use super::Engine;
 use crate::capture::{SAMPLE_RATE, wav};
 use crate::config::{Config, EndpointConfig};
 use crate::{Error, Result, endpoint, words};
+use std::time::Duration;
 
 const BOUNDARY: &str = "taptoyap-boundary-6f1c";
 
@@ -30,25 +31,26 @@ impl Engine for ServerEngine {
         "endpoint"
     }
 
-    fn whole_yap(&self) -> bool {
-        true
-    }
-
     /// `endpoint.timeout_secs` is sized for a short chat request; reading a yap takes the server
     /// as long again as the speech is long, at worst, and a failure here loses the whole yap.
-    fn read(&mut self, audio: &[f32]) -> Result<String> {
+    fn read(&mut self, speech: &[f32]) -> Result<String> {
         let mut endpoint = self.endpoint.clone();
-        endpoint.timeout_secs += (audio.len() / SAMPLE_RATE as usize) as u32;
+        endpoint.timeout_secs += (speech.len() / SAMPLE_RATE as usize) as u32;
         let content_type = format!("multipart/form-data; boundary={BOUNDARY}");
         let plain = |e: Error| e.say("The speech server did not read it");
         let v = endpoint::post(&endpoint, "audio/transcriptions", &content_type, |model| {
-            form(model, self.prompt.as_deref(), audio)
+            form(model, self.prompt.as_deref(), speech)
         })
         .map_err(plain)?;
         let text = v["text"]
             .as_str()
             .ok_or_else(|| plain(Error::new("the answer is not a transcription")))?;
         Ok(words::one_line(text))
+    }
+
+    /// The request bounds itself.
+    fn patience(&self, sound: Duration) -> Duration {
+        Duration::from_secs(self.endpoint.timeout_secs.into()) + 2 * sound + Duration::from_secs(10)
     }
 }
 
@@ -113,7 +115,13 @@ mod tests {
         let mut cfg = config(&url, Some(key.clone()));
         cfg.words = vec![words::Word::new("Smitner")];
         let mut e = ServerEngine::new(&cfg);
-        assert_eq!(e.read(&[0.5; 1600]).unwrap(), "hello there");
+        // Only the speech leaves: 1600 samples of the 2000.
+        let sound = [0.5; 2000];
+        let speech = [0..800, 1000..1800];
+        let pieces = e.pieces(&sound, &speech);
+        assert!(pieces.len() == 1 && e.other_pieces(&sound, &speech).is_none());
+        let said = e.read(&pieces[0]).unwrap();
+        assert_eq!(said, "hello there");
         let req = seen.join().unwrap();
         let head = text(&req);
         assert!(

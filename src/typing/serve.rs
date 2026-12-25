@@ -182,7 +182,7 @@ data_control!(
     ext_data_control_source_v1 ExtDataControlSourceV1
 );
 
-fn fail(what: &str, e: &dyn std::fmt::Display) -> Error {
+pub(super) fn fail(what: &str, e: &dyn std::fmt::Display) -> Error {
     Error::new(format!("{what}: {e}"))
 }
 

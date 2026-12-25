@@ -37,6 +37,7 @@ jobs:
           name="taptoyap-${GITHUB_REF_NAME#v}-x86_64-linux"
           mkdir "$name"
           cp target/release/taptoyap LICENSE "$name"/
+          cp -r --parents share/applications share/icons "$name"/
           bash share/linux/licences.sh > "$name/THIRD-PARTY-LICENSES.txt"
           # The README's "Install on other distros" section is the install text.
           sed -n '/<summary>Install on other distros<\/summary>/,/^<\/details>/p' README.md | sed '1d;$d' > "$name/INSTALL.md"

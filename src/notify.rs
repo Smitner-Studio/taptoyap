@@ -24,7 +24,7 @@ pub fn start_failed(why: &Error) {
         return;
     }
     let (tx, rx) = channel();
-    std::thread::spawn(move || tx.send(block_on(notify("Tap to Yap did not start", &text))));
+    std::thread::spawn(move || tx.send(block_on(notify("Tap to Yap is not running", &text))));
     if let Ok(Err(e)) = rx.recv_timeout(WITHIN) {
         eprintln!("taptoyap: no notification: {e}");
     }
