@@ -10,10 +10,10 @@
     "term": {
       "description": "The word exactly as it should be written. Goes to the speech model's prompt (the first 60 in file order) and to the tidy-up.",
       "type": "string",
-      "minLength": 1
+      "pattern": "\\S"
     },
     "said": {
-      "description": "The wrong spellings the speech model writes for this word in a transcript, spelled the way the model spells them (\"smit ner\" for Smitner). Read by the tidy-up only, to put them right; the speech model is never told it.",
+      "description": "The wrong spellings the speech model writes for this word in a transcript, or is likely to write, spelled the way the model spells them (\"smit ner\" for Smitner). While `typing.fix_names` is on, the app writes the term wherever one stands as a whole word, in any capitals; so never an ordinary word. It stands for the whole term. One that is another line's term, or that an earlier line has for another term, is then left out and reported. The tidy-up is told them too, the speech model never.",
       "type": "array",
       "items": { "type": "string" }
     },

@@ -30,6 +30,7 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME is not Cargo.toml's version $version" >&2; exit 1; }
           export TAPTOYAP_COMMIT=${GITHUB_SHA::7} # what `taptoyap --version` says behind the version
+          ears/transcribe-cpp/fetch.sh
           cargo test --release --locked
           cargo build --release --locked
       - name: Package

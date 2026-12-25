@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# task ears-android: build the ears and their tests for a 64-bit Android phone, C++ and all, and link them;
-# nothing is run. It takes Google's NDK from $ANDROID_NDK, else fetches it into target/ (784 MB from
-# dl.google.com, by its checksum), which is under the licence of the Android SDK.
+# task ears-android: build the ears' tests for a 64-bit Android phone, C++ and all, and link them, then build the
+# phone app's libyap.so and put it where the app's build takes it; nothing is run. It takes Google's NDK from
+# $ANDROID_NDK, else (on x86-64 Linux) fetches it into target/ (784 MB from dl.google.com, by its checksum), which is
+# under the licence of the Android SDK.
 #
-# Usage: android.sh (from the repository's root, in the flake's `android` shell, on x86-64 Linux)
+# Usage: android.sh (from the repository's root, in the flake's `android` shell)
 set -euo pipefail
 
 triple=aarch64-linux-android
@@ -16,7 +17,7 @@ if [ ! -d "$ndk" ]; then
   unzip -q "$work/ndk.zip" -d "$work"
   rm "$work/ndk.zip"
 fi
-bin=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin
+bin=$(echo "$ndk"/toolchains/llvm/prebuilt/*/bin)
 
 # transcribe.cpp asks for the C++ runtime and the threads by the names other systems have. Here the first
 # is called c++_static, and the second is in libc.
@@ -42,4 +43,29 @@ built=$(cargo test --locked --release --no-run -p taptoyap-ears --target "$tripl
 about=$("$bin/llvm-readelf" -hd "$built")
 grep -E 'Machine:|NEEDED' <<< "$about"
 grep -q 'Machine:.*AArch64' <<< "$about"
-echo "ears-android: ok crates=$(wc -l <<< "$crates") tests=$(stat -c %s "$built") bytes, linked and not run"
+
+yap=(--locked --release --manifest-path android/engine/Cargo.toml --target "$triple" --target-dir target)
+cargo fmt --check --manifest-path android/engine/Cargo.toml
+cargo clippy "${yap[@]}" --all-targets -- -D warnings
+cargo build "${yap[@]}"
+lib=target/$triple/release/libyap.so
+about=$("$bin/llvm-readelf" -ldW "$lib")
+grep NEEDED <<< "$about"
+if awk '$1 == "LOAD" && $NF != "0x4000" { bad = 1 } END { exit !bad }' <<< "$about"; then
+  echo "ears-android: red: libyap.so does not load on a phone with pages of 16 KB" >&2
+  exit 1
+fi
+names=$("$bin/llvm-nm" -D --defined-only "$lib" | awk '{ print $NF }')
+if grep -v '^Java_studio_smitner_taptoyap_Engine_' <<< "$names"; then
+  echo "ears-android: red: libyap.so shows more than the names Java calls" >&2
+  exit 1
+fi
+out=android/app/src/main/jniLibs/arm64-v8a
+mkdir -p "$out"
+cp "$lib" "$out/"
+# What is in it goes into the app beside it.
+bash share/linux/licences.sh "$triple" android/engine/Cargo.toml |
+  sed 's/ in LICENSE\./ in Apache-2.0.txt./' > android/licences/EARS.txt
+grep -q '^jni-sys ' android/licences/EARS.txt
+echo "ears-android: ok crates=$(wc -l <<< "$crates") tests=$(stat -c %s "$built") bytes, linked and not run;" \
+  "libyap.so=$(stat -c %s "$lib") bytes, $(wc -l <<< "$names") names"

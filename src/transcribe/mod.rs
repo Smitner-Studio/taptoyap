@@ -15,8 +15,8 @@ pub use stub::StubEngine;
 pub use taptoyap_ears::{Engine, LONGEST_READ, Look, Said, Word, is_unsure, looks};
 pub use worker::Transcriber;
 
-use crate::config::{Config, EngineKind};
-use crate::{Error, Result};
+use crate::config::{Config, EngineKind, Language};
+use crate::{Error, Result, words};
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -54,6 +54,8 @@ pub struct Times {
     /// The model's encoder and decoder within `read` (`Engine::spent`).
     pub encode: Duration,
     pub decode: Duration,
+    /// The second reading of a short yap, if there was one (`Transcriber::finish_short`).
+    pub again: Option<Duration>,
 }
 
 impl fmt::Display for Times {
@@ -66,7 +68,10 @@ impl fmt::Display for Times {
             self.read.as_millis(),
             self.encode.as_millis(),
             self.decode.as_millis()
-        )
+        )?;
+        self.again.map_or(Ok(()), |again| {
+            write!(f, ", read again {} ms", again.as_millis())
+        })
     }
 }
 
@@ -99,22 +104,33 @@ fn build_in(cfg: &Config, signed: bool) -> Result<Box<dyn Engine>> {
             "engine: no model: {MODEL_DIR_VAR} is unset (the package sets it) and engine.model is not in the config"
         ))
     })?;
-    Ok(Box::new(taptoyap_ears::open(Spec {
+    let spec = spec(cfg, kind, model, signed);
+    Ok(Box::new(taptoyap_ears::open(spec)?))
+}
+
+/// What a local engine is told of the config.
+fn spec(cfg: &Config, kind: Kind, model: PathBuf, signed: bool) -> Spec {
+    Spec {
         kind,
         model,
         checksum: Some(Checksum {
             own: cfg.engine.model_sha256.clone(),
             pinned_only: signed,
         }),
-        words: cfg.words.clone(),
-        language: language(kind),
+        words: told(cfg).to_vec(),
+        language: language(kind, cfg.engine.language),
+        leave_out_ums: cfg.engine.leave_out_ums,
         threads: 0,
-    })?))
+    }
 }
 
 /// Cohere is told the language, so that an accent is not taken for another one; the others find it out.
-fn language(kind: Kind) -> Option<String> {
-    (kind == Kind::Cohere).then(|| "en".into())
+fn language(kind: Kind, spoken: Language) -> Option<String> {
+    let code = match spoken {
+        Language::English => "en",
+        Language::German => "de",
+    };
+    (kind == Kind::Cohere).then(|| code.into())
 }
 
 fn model_dir() -> Option<PathBuf> {
@@ -138,17 +154,41 @@ fn packaged(cfg: &Config, dir: Option<PathBuf>, engine: EngineKind) -> bool {
 
 /// Whether the engine built for `old` is not the one `new` asks for: only what the engine reads counts.
 pub fn changed(old: &Config, new: &Config) -> bool {
-    old.engine != new.engine
+    let mut engine = old.engine.clone();
+    if languages(new).is_empty() {
+        engine.language = new.engine.language;
+    }
+    if !can_leave_out_ums(new) {
+        engine.leave_out_ums = new.engine.leave_out_ums;
+    }
+    engine != new.engine
         || (new.engine.name == EngineKind::Endpoint && old.endpoint != new.endpoint)
-        || (untold(new).is_none() && old.words != new.words)
+        || terms(old) != terms(new)
+}
+
+/// The words that reach the engine in use, from the top of the list: a few in the prompt of Whisper or a server, many for Cohere,
+/// but only while "Write names right" is on, for it writes a listed name where it hears one near.
+pub fn told(cfg: &Config) -> &[words::Word] {
+    let (list, most) = match cfg.engine.name {
+        EngineKind::Cohere => (cfg.fixed(), words::LEANT_TERMS),
+        EngineKind::Parakeet => return &[],
+        EngineKind::Whisper | EngineKind::Endpoint | EngineKind::Stub => {
+            (&cfg.words[..], words::PROMPT_TERMS)
+        }
+    };
+    &list[..most.min(list.len())]
+}
+
+fn terms(cfg: &Config) -> Vec<&str> {
+    told(cfg).iter().map(|w| w.term.as_str()).collect()
 }
 
 /// The name of the engine in use, if it is told none of the words list.
 pub fn untold(cfg: &Config) -> Option<&'static str> {
     match cfg.engine.name {
-        EngineKind::Cohere => Some("Cohere"),
+        EngineKind::Cohere if !cfg.typing.fix_names => Some("Cohere"),
         EngineKind::Parakeet => Some("Parakeet"),
-        EngineKind::Whisper | EngineKind::Endpoint | EngineKind::Stub => None,
+        EngineKind::Cohere | EngineKind::Whisper | EngineKind::Endpoint | EngineKind::Stub => None,
     }
 }
 
@@ -176,16 +216,33 @@ pub fn choices(cfg: &Config) -> Vec<(String, EngineKind)> {
     engines
 }
 
+/// The languages to choose from, where the engine in use is told one.
+pub fn languages(cfg: &Config) -> &'static [(&'static str, Language)] {
+    match cfg.engine.name {
+        EngineKind::Cohere => &[("English", Language::English), ("German", Language::German)],
+        _ => &[],
+    }
+}
+
+/// Whether the engine in use can leave out ums, where it is asked to.
+pub fn can_leave_out_ums(cfg: &Config) -> bool {
+    cfg.engine.name == EngineKind::Cohere
+}
+
 /// What the engine in use does not do, for the settings to say: nothing is lost without a word.
 pub fn limits(cfg: &Config) -> Option<String> {
     if cfg.engine.name != EngineKind::Cohere {
         return None;
     }
-    let english = "Hears English only; Whisper knows other languages.";
-    Some(match cfg.words.len() {
-        0 => english.to_string(),
-        n => format!("{english} It does not read your words list ({n}); Whisper does."),
-    })
+    let one = "It takes all you say for this language; Whisper works yours out by itself.";
+    let list = match cfg.words.len() {
+        0 => return Some(one.to_string()),
+        n if n > words::LEANT_TERMS => format!("the first {} of {n}", words::LEANT_TERMS),
+        n => n.to_string(),
+    };
+    Some(format!(
+        "{one} It is told your words list ({list}) only while \"Write names right\" is on."
+    ))
 }
 
 #[cfg(test)]
@@ -208,9 +265,28 @@ mod tests {
 
     #[test]
     fn only_cohere_is_told_the_language() {
-        assert_eq!(language(Kind::Cohere).as_deref(), Some("en"));
-        assert_eq!(language(Kind::Whisper), None);
-        assert_eq!(language(Kind::Parakeet), None);
+        for (kind, english, german) in [
+            (Kind::Whisper, None, None),
+            (Kind::Cohere, Some("en"), Some("de")),
+            (Kind::Parakeet, None, None),
+        ] {
+            for (spoken, code) in [(Language::default(), english), (Language::German, german)] {
+                assert_eq!(language(kind, spoken).as_deref(), code, "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_engine_is_told_what_the_switch_for_ums_says_and_only_cohere_has_one() {
+        let mut cfg = Config::default();
+        for on in [false, true] {
+            cfg.engine.leave_out_ums = on;
+            let spec = spec(&cfg, Kind::Cohere, PathBuf::new(), false);
+            assert_eq!(spec.leave_out_ums, on);
+        }
+        assert!(!can_leave_out_ums(&cfg));
+        cfg.engine.name = EngineKind::Cohere;
+        assert!(can_leave_out_ums(&cfg));
     }
 
     /// The engine asks before it loads: transcribe.cpp never sees the file.
@@ -245,12 +321,40 @@ mod tests {
     }
 
     #[test]
-    fn an_engine_that_ignores_the_words_list_says_so() {
+    fn cohere_says_when_it_is_told_the_words_list_and_how_much_of_it() {
         let mut cfg = Config::default();
         assert_eq!(limits(&cfg), None);
         cfg.engine.name = EngineKind::Cohere;
         assert!(!limits(&cfg).unwrap().contains("words list"), "it is empty");
-        cfg.words = vec![crate::words::Word::new("NixOS")];
-        assert!(limits(&cfg).unwrap().contains("words list (1)"));
+        cfg.words = vec![words::Word::new("NixOS")];
+        let said = limits(&cfg).unwrap();
+        assert!(said.ends_with("words list (1) only while \"Write names right\" is on."));
+        cfg.words = vec![words::Word::new("NixOS"); 501];
+        let said = limits(&cfg).unwrap();
+        assert!(said.contains("words list (the first 500 of 501) only"));
+    }
+
+    #[test]
+    fn cohere_is_told_the_words_only_while_names_are_written_right_and_parakeet_never() {
+        let list: Vec<_> = (0..600).map(|i| format!("w{i}")).collect();
+        let mut cfg = Config {
+            words: list.iter().map(|w| words::Word::new(w)).collect(),
+            ..Config::default()
+        };
+        for (engine, off, on) in [
+            (EngineKind::Whisper, 60, 60),
+            (EngineKind::Endpoint, 60, 60),
+            (EngineKind::Cohere, 0, 500),
+            (EngineKind::Parakeet, 0, 0),
+        ] {
+            cfg.engine.name = engine;
+            for (right, many) in [(false, off), (true, on)] {
+                cfg.typing.fix_names = right;
+                assert_eq!(terms(&cfg), list[..many], "{engine:?}");
+                let spec = spec(&cfg, Kind::Cohere, PathBuf::new(), false);
+                assert_eq!(spec.words, cfg.words[..many], "{engine:?}");
+                assert_eq!(untold(&cfg).is_some(), many == 0, "{engine:?}");
+            }
+        }
     }
 }

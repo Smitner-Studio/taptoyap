@@ -4,15 +4,17 @@
 //! preview never queues behind itself. The final reading goes ahead of both and drops what waits.
 //!
 //! An engine that reads the yap in parts (`Engine::in_parts`) reads each for good as soon as it is over, ahead of the preview.
-//! The final reading takes those words and reads what is left: the end (`Phrases::ended`), and any part that failed.
+//! Once in each quiet (`Phrases::hushed`) it reads what is left, as if the yap were over: if nothing sounds after that, these are the
+//! words, and the tap waits for nothing, or for the end of that reading. The final reading takes all those words and reads what
+//! is missing: the end (`Phrases::ended`), and any part that failed.
 //!
 //! A read cannot be stopped, so the tap waits for the one it meets. An engine that reads slower than guesses
 //! are made would never be free, so it rests between them (`Worker::rest`). What counts is how long its
 //! last read took, not which engine it is.
 
-use super::{Engine, Reading, Said, Times, Word, Words};
+use super::{Engine, Reading, Said, Times, Words};
 use crate::capture::{SAMPLE_RATE, length};
-use crate::phrase::{self, Phrases, Spans};
+use crate::phrase::{self, PART_MOST, Phrases, Spans};
 use crate::{Error, Result};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -21,12 +23,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use taptoyap_ears::reading::{UNSURE, joined, or_again, read_pieces};
-use taptoyap_ears::{measure_refresh, nonsense::is_nonsense, steady::steady};
+use taptoyap_ears::{measure_refresh, nonsense::is_nonsense, steady::Line};
 
 /// A guess is made after this much new speech in the open piece.
 const GUESS_EVERY: usize = SAMPLE_RATE as usize * 3 / 10;
 /// The first guess of a piece waits for this much: a model given less writes what was not said.
 const FIRST_GUESS: usize = SAMPLE_RATE as usize * 6 / 10;
+/// The silence put before and after a short yap when its engine is asked again (`Engine::needs_silence`): 0.5 s.
+const AROUND: usize = SAMPLE_RATE as usize / 2;
 const DIED: &str = "the model thread died or hung";
 const NOTHING: &str = "it heard no words in what was said";
 
@@ -36,6 +40,8 @@ enum Job {
     Open(usize, Vec<f32>, bool),
     /// A part of the yap that is over, and where it lies.
     Part(Range<usize>, Vec<f32>),
+    /// All that is left of the yap in a quiet that may be its end, and where it lies.
+    Left(Range<usize>, Vec<f32>),
     Final(Yap, Sender<Answer>),
     /// The yap ended with nothing to read: forget what waits, answer nothing.
     Reset,
@@ -46,6 +52,8 @@ struct Yap {
     sound: Vec<f32>,
     spans: Spans,
     ended: Instant,
+    /// See `Transcriber::finish_short`.
+    short: bool,
 }
 
 /// An error stands for no reading at all, a `Reading` for what is typed, no words included.
@@ -67,13 +75,16 @@ pub struct Transcriber {
     name: String,
     /// See `Engine::in_parts`.
     in_parts: bool,
+    /// See `Engine::needs_silence`.
+    needs_silence: bool,
     jobs: Option<Sender<Job>>,
     heard: Receiver<Heard>,
     thread: Option<JoinHandle<()>>,
-    /// This yap, until `finish`: parts and phrases handed over, the open piece's length at the last guess and whether
-    /// the words had paused then,
+    /// This yap, until `finish`: parts and phrases handed over, the last quiet (`Phrases::hushed`), the open piece's length at the
+    /// last guess and whether the words had paused then,
     /// and the preview's words per phrase (the fallback of a yap that cannot be read).
     parts: usize,
+    hushed: Option<usize>,
     sent: usize,
     guessed: (usize, bool),
     previews: Vec<String>,
@@ -86,6 +97,7 @@ impl Transcriber {
     /// Start the worker thread, which owns `engine` until the transcriber is dropped.
     pub fn new(engine: Box<dyn Engine>) -> Transcriber {
         let (name, in_parts) = (engine.name().to_string(), engine.in_parts());
+        let needs_silence = engine.needs_silence();
         let (jobs, job_rx) = channel();
         let (out, heard) = channel();
         let trace = crate::traced();
@@ -97,6 +109,7 @@ impl Transcriber {
                 out,
                 trace,
                 parts: VecDeque::new(),
+                left: None,
                 texts: HashMap::new(),
                 sealed: VecDeque::new(),
                 open: None,
@@ -112,10 +125,12 @@ impl Transcriber {
         Transcriber {
             name,
             in_parts,
+            needs_silence,
             jobs: Some(jobs),
             heard,
             thread: Some(thread),
             parts: 0,
+            hushed: None,
             sent: 0,
             guessed: (0, false),
             previews: Vec::new(),
@@ -160,7 +175,8 @@ impl Transcriber {
         self.collect(sealed.len())
     }
 
-    /// Hand the worker the parts of the yap that are over since the last call. `sound` is all of it so far.
+    /// Hand the worker the parts of the yap that are over since the last call and, once in each quiet, what is left of it.
+    /// `sound` is all of it so far.
     pub fn read_ahead(&mut self, phrases: &Phrases, sound: &[f32]) {
         if !self.in_parts {
             return;
@@ -169,15 +185,43 @@ impl Transcriber {
             let _ = self.send(Job::Part(part.clone(), sound[part.clone()].to_vec()));
         }
         self.parts = phrases.parts().len();
+        let hushed = phrases.hushed();
+        if hushed.is_some() && hushed != self.hushed {
+            self.hushed = hushed;
+            let (spans, now) = (phrases.ended(), phrases.pushed());
+            // A longer sound is read in several pieces.
+            if !spans.left().is_empty() && now - spans.rest <= PART_MOST {
+                let _ = self.send(Job::Left(spans.rest..now, sound[spans.rest..now].to_vec()));
+            }
+        }
     }
 
-    /// The yap ended: read `sound` where `spans` says, but for the parts that were read already. One that cannot be
+    /// Whether the engine's words for a short yap are judged by a second reading (`finish_short`).
+    pub fn needs_silence(&self) -> bool {
+        self.needs_silence
+    }
+
+    /// The yap ended: read `sound` where `spans` says, but for what was read already. One that cannot be
     /// read, or a worker that is gone or reads past its bound, gives the preview's words
     /// and a problem; such a worker is left behind (never joined) and read from no more. A yap
     /// with no speech reads nothing and waits for nothing, however long the guess in progress is;
     /// so ending "Hear me" does not notice an engine that is already hung, and the next yap with
     /// speech does.
     pub fn finish(&mut self, sound: Vec<f32>, spans: Spans) -> Reading {
+        self.end(sound, spans, false)
+    }
+
+    /// `finish` for a short yap that a hand ended (`Phrases::short`): its words count only if the engine writes
+    /// some amid silence too (`Engine::needs_silence`), and none is no problem.
+    pub fn finish_short(&mut self, sound: Vec<f32>, speech: Vec<Range<usize>>) -> Reading {
+        let spans = Spans {
+            speech,
+            ..Default::default()
+        };
+        self.end(sound, spans, true)
+    }
+
+    fn end(&mut self, sound: Vec<f32>, spans: Spans, short: bool) -> Reading {
         let ended = Instant::now();
         let mut reading = Reading::default();
         if spans.speech.is_empty() {
@@ -187,6 +231,7 @@ impl Transcriber {
                 sound,
                 spans,
                 ended,
+                short,
             };
             let (reply, answer) = channel();
             let sent = self.send(Job::Final(yap, reply));
@@ -197,12 +242,17 @@ impl Transcriber {
             let (read, times) = answer.unwrap_or_else(|| (Err(Error::new(DIED)), Times::default()));
             reading = settled(read, &self.previews);
             reading.times = times;
+            if short {
+                // It is read though it may be no voice: then no words are the answer, and nothing has failed.
+                reading.problem.take_if(|p| p.0 == NOTHING);
+            }
         }
         if self.died {
             // A hung model never ends its thread, and joining it would hang the core in its place.
             self.thread = None;
         }
-        (self.parts, self.sent, self.guessed) = (0, 0, (0, false));
+        (self.parts, self.hushed) = (0, None);
+        (self.sent, self.guessed) = (0, (0, false));
         self.previews.clear();
         self.yap += 1;
         reading
@@ -314,7 +364,10 @@ struct Worker {
     /// TAPTOYAP_TRACE: each reading's place, length, peak and words on stderr.
     trace: bool,
     parts: VecDeque<(Range<usize>, Vec<f32>)>,
-    /// The words of the parts read so far, by their place. One that failed or had no words is not in it.
+    /// What was left of the yap in the last quiet.
+    left: Option<(Range<usize>, Vec<f32>)>,
+    /// The words of the parts read so far, and of what was left in each quiet, by their place. One that failed or had no words
+    /// is not in it.
     texts: HashMap<Range<usize>, String>,
     sealed: VecDeque<(usize, Vec<f32>)>,
     open: Option<(usize, Vec<f32>, bool)>,
@@ -332,18 +385,19 @@ struct Worker {
     deadline: Deadline,
 }
 
-/// What the last guess was: of which piece, how much audio it had, its words, and those shown for it.
+/// What the last guess was: of which piece, how much audio it had, its words, and the line they stand in.
 struct Last {
     slot: usize,
     len: usize,
     said: Said,
-    shown: Vec<Word>,
+    line: Line,
 }
 
 impl Worker {
     fn run(mut self, jobs: Receiver<Job>) {
         loop {
-            if self.parts.is_empty() && self.sealed.is_empty() && self.open.is_none() {
+            let idle = self.parts.is_empty() && self.left.is_none();
+            if idle && self.sealed.is_empty() && self.open.is_none() {
                 match jobs.recv() {
                     Ok(job) => self.take(job),
                     Err(_) => return,
@@ -352,11 +406,11 @@ impl Worker {
             for job in jobs.try_iter() {
                 self.take(job);
             }
-            if let Some((part, pcm)) = self.parts.pop_front() {
+            if let Some((place, pcm)) = self.parts.pop_front().or_else(|| self.left.take()) {
                 if let Ok((text, false)) = self.read(&[pcm], "part", &mut Times::default())
                     && !text.is_empty()
                 {
-                    self.texts.insert(part, text);
+                    self.texts.insert(place, text);
                 }
                 continue;
             }
@@ -383,17 +437,15 @@ impl Worker {
             if let Some(mut said) = said {
                 if !sure {
                     let last = self.last.take().filter(|l| l.slot == slot);
-                    let (before, shown) =
-                        last.map_or_else(Default::default, |l| (l.said.words, l.shown));
+                    let mut line = last.map(|l| l.line).unwrap_or_default();
                     // A slow engine's second guess would bring the last word seconds later.
                     let whole = paused || self.slow();
-                    let shown = steady(&shown, &before, &said.words, whole);
-                    let words = shown.clone();
+                    let words = line.guess(&said.words, whole).to_vec();
                     self.last = Some(Last {
                         slot,
                         len: pcm.len(),
                         said: said.clone(),
-                        shown,
+                        line,
                     });
                     said.words = words;
                 }
@@ -464,6 +516,8 @@ impl Worker {
             }
             Job::Open(slot, pcm, paused) => self.open = Some((slot, pcm, paused)),
             Job::Part(part, pcm) => self.parts.push_back((part, pcm)),
+            // If more is said it is read for nothing, and the tap would wait for a slow engine.
+            Job::Left(left, pcm) => self.left = (!self.slow()).then_some((left, pcm)),
             Job::Reset => {
                 self.held.clear();
                 self.forget();
@@ -478,7 +532,7 @@ impl Worker {
                     ..Default::default()
                 };
                 let read = self.words(&yap, &mut times);
-                times.read = begun.elapsed();
+                times.read = begun.elapsed() - times.again.unwrap_or_default();
                 self.forget();
                 let _ = reply.send((read, times));
                 self.timed(0, |engine| engine.forget()); // nobody waits for this
@@ -489,6 +543,7 @@ impl Worker {
     /// The yap is over: nothing that waits is read, and what is read from here on is the next one's.
     fn forget(&mut self) {
         self.parts.clear();
+        self.left = None;
         self.texts.clear();
         self.sealed.clear();
         self.open = None;
@@ -506,6 +561,11 @@ impl Worker {
             let others = self.engine.other_pieces(&yap.sound, speech)?;
             Some(self.read(&others, "again", times))
         })?;
+        let judged = yap.short && problem.is_none() && !text.is_empty();
+        if judged && self.silent_amid_silence(&yap.sound, times) {
+            eprintln!("taptoyap: words held back: a short yap in which nobody seems to speak");
+            return Ok(Reading::default());
+        }
         let blank = blank.then(|| Error::new(format!("{UNSURE}: a part read as no words")));
         Ok(Reading {
             text,
@@ -534,14 +594,34 @@ impl Worker {
         }
         let left = spans.left();
         if !left.is_empty() {
-            let pieces = self.engine.pieces(&sound[spans.rest..], &left);
-            let (text, bad) = self.read(&pieces, "final", times)?;
+            // Read in the quiet, and nothing has sounded since.
+            let whole = |at: &Range<usize>| at.start == spans.rest && at.end >= spans.sounded;
+            let early = self.texts.iter().find(|(place, _)| whole(place));
+            let (text, bad) = match early {
+                Some((_, text)) => (text.clone(), false),
+                None => {
+                    let pieces = self.engine.pieces(&sound[spans.rest..], &left);
+                    self.read(&pieces, "final", times)?
+                }
+            };
             nonsense |= bad;
             // Behind a part there is talking, too (`Phrases::ended`). Without parts this is the whole yap: see `settled`.
             *blank |= text.is_empty() && !spans.parts.is_empty();
             texts.push(text);
         }
         Ok((joined(&texts), nonsense))
+    }
+
+    /// Whether an engine that wrote words for `sound`, the whole of a short yap, writes none once silence stands
+    /// around it: then nobody spoke. Not if this reading fails: the words stand.
+    fn silent_amid_silence(&mut self, sound: &[f32], times: &mut Times) -> bool {
+        let quiet = [0.0; AROUND];
+        let begun = Instant::now();
+        let piece = [&quiet[..], sound, &quiet].concat();
+        let read = self.timed(piece.len(), |engine| engine.read_amid_silence(&piece));
+        times.again = Some(begun.elapsed());
+        self.trace(&piece, "amid silence", &read);
+        read.is_ok_and(|text| !text.chars().any(char::is_alphanumeric))
     }
 
     /// The words of `pieces`, each read within a bound of its own, and whether any is nonsense for its length.
@@ -746,6 +826,7 @@ mod tests {
             spans: undivided(speech),
             sound,
             ended: Instant::now(),
+            short: false,
         };
         (Job::Final(yap, reply), answer)
     }
@@ -860,6 +941,7 @@ mod tests {
             out,
             trace: false,
             parts: VecDeque::new(),
+            left: None,
             texts: HashMap::new(),
             sealed: VecDeque::new(),
             open: None,
@@ -1254,6 +1336,31 @@ mod tests {
     }
 
     #[test]
+    fn a_short_yap_is_read_amid_silence_too_and_the_next_one_is_previewed_as_ever() {
+        let (sound, speech) = short_yap();
+        let len = sound.len();
+        for (amid, typed) in [
+            (Ok(" ..."), ""),
+            (Ok("Oh yeah."), "Yeah."),
+            (Err(Error::new("broken")), "Yeah."),
+        ] {
+            let mut t = cuts(CEILING, (whole, None), move |piece| {
+                if piece.len() == len + 2 * AROUND {
+                    return amid.clone().map(String::from);
+                }
+                Ok("Yeah.".into())
+            });
+            let reading = t.finish_short(sound.clone(), speech.clone());
+            assert_eq!(reading.text, typed);
+            assert_eq!(reading.problem, None);
+            assert!(reading.times.again.is_some());
+            // Both sides count the short yap once, or this guess would be taken for one of it.
+            t.send(Job::Open(0, vec![0.0; 16_000], true)).unwrap();
+            assert_eq!(next_guess(&mut t), "Yeah.");
+        }
+    }
+
+    #[test]
     fn an_engine_that_wants_it_reads_the_whole_sound_and_nothing_if_nobody_spoke() {
         let given = Seen::default();
         let log = given.clone();
@@ -1380,6 +1487,7 @@ mod tests {
             speech,
             parts,
             rest: 3000,
+            sounded: 6000,
         };
         (vec![0.1; 6000], spans)
     }
@@ -1473,6 +1581,114 @@ mod tests {
         let reading = finish(&mut t, vec![0.1; 1000], one);
         assert_eq!(reading.text, "1000");
         assert_eq!(*seen.lock().unwrap(), [100, 1000, 200, 1000]);
+    }
+
+    /// The spans of a yap that has no parts and one phrase, of 1000 samples, and whose last sound ends there.
+    fn sounded(end: usize) -> Spans {
+        Spans {
+            sounded: end,
+            ..undivided(std::iter::once(0..1000).collect())
+        }
+    }
+
+    fn hand_over(t: &Transcriber, len: usize) {
+        t.send(Job::Left(0..len, vec![0.1; len])).unwrap();
+    }
+
+    #[test]
+    fn what_was_read_in_a_quiet_is_typed_if_nothing_sounded_after_that() {
+        for (quiets, last, text) in [
+            (vec![3000], 3000, "3000"),
+            (vec![3000], 3001, "1000"),
+            (vec![3000, 5000], 3001, "5000"),
+        ] {
+            let (mut t, seen, release) = in_parts();
+            for (n, len) in quiets.iter().enumerate() {
+                release.send(()).unwrap();
+                hand_over(&t, *len);
+                wait_for_reads(&seen, n + 1);
+            }
+            release.send(()).unwrap();
+            let reading = t.finish(vec![0.1; 6000], sounded(last));
+            assert_eq!((reading.text.as_str(), reading.problem), (text, None));
+            let again = usize::from(text == "1000");
+            assert_eq!(seen.lock().unwrap().len(), quiets.len() + again);
+        }
+    }
+
+    #[test]
+    fn the_tap_waits_for_the_quiet_that_is_being_read() {
+        let (mut t, seen, release) = in_parts();
+        hand_over(&t, 3000);
+        wait_for_reads(&seen, 1);
+        let end = std::thread::spawn(move || t.finish(vec![0.1; 6000], sounded(1000)));
+        std::thread::sleep(Duration::from_millis(50)); // the yap ends while it is read
+        release.send(()).unwrap();
+        assert_eq!(end.join().unwrap().text, "3000");
+        assert_eq!(*seen.lock().unwrap(), [3000]);
+    }
+
+    #[test]
+    fn of_the_quiets_that_wait_the_newest_is_read_and_none_once_the_yap_is_over() {
+        for (over, read) in [(false, vec![100, 4000, 200]), (true, vec![100, 200])] {
+            let (mut t, seen, release) = in_parts();
+            t.send(Job::Part(0..100, vec![0.1; 100])).unwrap();
+            wait_for_reads(&seen, 1);
+            hand_over(&t, 3000);
+            hand_over(&t, 4000);
+            if over {
+                t.finish(Vec::new(), Spans::default());
+            }
+            // What is said next.
+            t.send(Job::Open(0, vec![0.0; 200], true)).unwrap();
+            for _ in &read {
+                release.send(()).unwrap();
+            }
+            wait_for_reads(&seen, read.len());
+            assert_eq!(*seen.lock().unwrap(), read);
+        }
+    }
+
+    #[test]
+    fn a_slow_engine_reads_nothing_early_or_the_tap_would_wait_for_it() {
+        for (ms, early) in [(300, true), (310, false)] {
+            let took = Duration::from_millis(ms);
+            let (mut worker, _heard) = after_a_read_of(took, Takes(took, Arc::default()));
+            worker.take(Job::Left(0..1000, vec![0.0; 1000]));
+            assert_eq!(worker.left.is_some(), early, "{ms} ms");
+        }
+    }
+
+    /// What is left of a yap each time it is handed over while the yap goes on: from where to where, in ms.
+    fn handed_over(sound: &[f32]) -> Vec<(usize, usize)> {
+        let (jobs, sent) = channel();
+        let (mut t, ..) = in_parts();
+        t.jobs = Some(jobs);
+        let mut phrases = Phrases::default();
+        for chunk in sound.chunks(320) {
+            phrases.push(chunk, false);
+            t.read_ahead(&phrases, &sound[..phrases.pushed()]);
+        }
+        let mut left = Vec::new();
+        for job in sent.try_iter() {
+            if let Job::Left(place, pcm) = job {
+                assert!(pcm == sound[place.clone()]);
+                left.push((place.start / 16, place.end / 16));
+            }
+        }
+        left
+    }
+
+    #[test]
+    fn what_is_left_of_a_yap_is_handed_over_once_in_each_quiet_if_it_is_one_piece() {
+        let quiet = |ms| tone(ms, 0.001);
+        let said = [quiet(300), tone(3000, 0.14), quiet(1500)].concat();
+        let sound = [said, tone(500, 0.14), quiet(900)].concat();
+        assert_eq!(handed_over(&sound), [(0, 3800), (0, 5800)]);
+        // A soft sound after 33 s of talk: all of it has to be read again, 35.3 s when it is quiet.
+        let talk = [tone(960, 0.14), quiet(40)].concat().repeat(33);
+        let end = [quiet(1400), tone(140, 0.0024), quiet(900)].concat();
+        assert!(handed_over(&[quiet(300), talk, end].concat()).is_empty());
     }
 
     #[test]
@@ -1584,5 +1800,8 @@ mod tests {
             shown.to_string(),
             "sound 1.50 s, wait 464 ms, read 972 ms (encode 10, decode 10)"
         );
+        let again = Some(Duration::from_millis(51));
+        let shown = Times { again, ..shown }.to_string();
+        assert!(shown.ends_with("decode 10), read again 51 ms"), "{shown}");
     }
 }

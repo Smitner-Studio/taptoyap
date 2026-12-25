@@ -155,7 +155,9 @@ pub fn start(bus: &Bus, clicks: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::SAMPLE_RATE;
     use crate::core::CLICK_GUARD;
+    use crate::phrase::Phrases;
 
     #[test]
     fn each_moment_has_its_click() {
@@ -208,5 +210,62 @@ mod tests {
         // The listening click ends well inside the core's click guard.
         let ms = (synth(Cue::Listening).len() - 44) / 2 * 1000 / RATE as usize;
         assert!(Duration::from_millis(ms as u64) < CLICK_GUARD);
+    }
+
+    /// Samples of a microphone in a millisecond.
+    const MS: usize = SAMPLE_RATE as usize / 1000;
+
+    /// Room noise at about -60 dBFS.
+    fn room(ms: usize) -> Vec<f32> {
+        (0..ms * MS)
+            .map(|i| 0.001 * (i as f32 * 1.7).sin())
+            .collect()
+    }
+
+    /// A hum of about 200 Hz, a pitch that a voice has.
+    fn hum(ms: usize, amp: f32) -> Vec<f32> {
+        (0..ms * MS)
+            .map(|i| amp * (i as f32 * 0.08).sin())
+            .collect()
+    }
+
+    /// `sound` with our own listening click over it `at` ms after its beginning, as a microphone at 16 kHz hears it,
+    /// `db` under the file that is played (48 kHz, 16 bits).
+    fn with_click(mut sound: Vec<f32>, at: usize, db: f32) -> Vec<f32> {
+        let file = synth(Cue::Listening);
+        let click = file[44..].as_chunks::<6>().0.iter().map(|c| {
+            let sample = |i| f32::from(i16::from_le_bytes([c[i], c[i + 1]]));
+            (sample(0) + sample(2) + sample(4)) / 3.0 / 32768.0
+        });
+        for (x, c) in sound[at * MS..].iter_mut().zip(click) {
+            *x += c * 10_f32.powf(db / 20.0);
+        }
+        sound
+    }
+
+    /// What the judge finds in the whole of a short yap that a hand ended. Pushed as deaf, or the judge that runs along
+    /// would answer first.
+    fn short_word(sound: &[f32]) -> bool {
+        let mut phrases = Phrases::default();
+        phrases.push(sound, true);
+        assert!(!phrases.spoke());
+        phrases.ended_by_hand();
+        assert!(phrases.short());
+        !phrases.short_speech(sound).is_empty()
+    }
+
+    /// The judge knows the click by its two tones (`phrase::is_click`): these are the ones it is made of.
+    #[test]
+    fn a_short_word_is_heard_through_our_own_click_and_the_click_alone_is_none() {
+        for db in [0.0, -12.0, -24.0] {
+            for at in (20..=150).step_by(10) {
+                assert!(
+                    !short_word(&with_click(room(1000), at, db)),
+                    "{db} dB, {at} ms"
+                );
+                let word = [hum(300, 0.14), room(300)].concat();
+                assert!(short_word(&with_click(word, at, db)), "{db} dB, {at} ms");
+            }
+        }
     }
 }

@@ -42,13 +42,22 @@ pub enum EngineKind {
     /// transcribe.cpp Whisper large-v3-turbo on the GPU (Vulkan, CPU fallback), the default: it
     /// spelled better than Parakeet on the studio test set (word error 14% against 20%).
     Whisper,
-    /// transcribe.cpp Cohere Transcribe 2.0 Nano on the GPU (CPU fallback), told that it hears
-    /// English. It takes no studio words.
+    /// transcribe.cpp Cohere Transcribe 2.0 Nano on the GPU (CPU fallback), told which
+    /// `Language` it hears. It takes no studio words.
     Cohere,
     /// An OpenAI-compatible transcription endpoint.
     Endpoint,
     /// Canned words, for tests and development.
     Stub,
+}
+
+/// The language spoken, for an engine that is told it: those measured with Cohere, no others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    English,
+    German,
 }
 
 /// Which voice engine runs. Models are pinned and fetched by Nix, never at run time.
@@ -61,6 +70,10 @@ pub struct EngineConfig {
     pub model: Option<String>,
     /// The local engines: the sha256 of the file `model` names, when it is not a pinned model.
     pub model_sha256: Option<String>,
+    /// Told to Cohere alone: Whisper and Parakeet work it out, a server is not told.
+    pub language: Language,
+    /// Cohere alone can: no "um" and few words said twice by accident, in the pop-up as in the text.
+    pub leave_out_ums: bool,
 }
 
 impl Default for EngineConfig {
@@ -69,6 +82,8 @@ impl Default for EngineConfig {
             name: EngineKind::Whisper,
             model: None,
             model_sha256: None,
+            language: Language::English,
+            leave_out_ums: false,
         }
     }
 }
@@ -129,6 +144,9 @@ pub struct TypingConfig {
     /// Window classes that are terminals as well as the built-in ones (matched without regard to
     /// case), for `paste_key = "auto"`: a terminal gets Ctrl+Shift+V.
     pub terminals: Vec<String>,
+    /// Each wrong spelling under `said` in the words file is written as its `term` (`words::Spelling`).
+    /// Off, only the tidy-up is told them.
+    pub fix_names: bool,
 }
 
 impl Default for TypingConfig {
@@ -137,6 +155,7 @@ impl Default for TypingConfig {
             paste_key: PasteKey::Auto,
             only_start_window: true,
             terminals: Vec::new(),
+            fix_names: false,
         }
     }
 }
@@ -267,12 +286,9 @@ impl Config {
         let at = |e: &dyn std::fmt::Display| Error::new(format!("{}: {e}", path.display()));
         let cfg = match std::fs::read_to_string(path) {
             Ok(text) => {
-                let marked = marked_engine(&text);
-                let (text, old) = without_words_table(&text);
-                let mut cfg = Config::from_toml(&text).map_err(|e| at(&e))?;
-                if let Some(name) = marked {
-                    cfg.engine.name = name;
-                }
+                let (rest, old) = without_words_table(&text);
+                let mut cfg = Config::from_toml(&rest).map_err(|e| at(&e))?;
+                take_marks(&text, &mut cfg.engine);
                 if let Some(old) = old {
                     // A failed write must not stop the app: [words] stays in the file and the
                     // next load tries again, and the migration is safe to repeat.
@@ -296,9 +312,14 @@ impl Config {
             Err(e) => return Err(at(&e)),
         };
         let file = words::path_beside(path);
-        let (words, words_skipped) = words::load(&file);
-        for e in &words_skipped {
-            eprintln!("taptoyap: words file {}, {e}", file.display());
+        let (words, words_skipped) = words::load(&file, cfg.typing.fix_names);
+        if !words_skipped.is_empty() {
+            // Not why: a reason can quote what stands in the file, and the log holds nobody's words.
+            eprintln!(
+                "taptoyap: words file {}: skipped={}, `taptoyap reload` says the first and why",
+                file.display(),
+                words_skipped.len()
+            );
         }
         Ok(Config {
             words,
@@ -315,7 +336,9 @@ impl Config {
     /// symlinked `config.toml` is replaced by a regular file.
     ///
     /// Tap to Yap 0.2.0 does not start with an engine or a key it does not know, so Cohere is
-    /// written as a comment, `ENGINE_MARK`, which 0.2.0 skips and its next save drops.
+    /// written as a comment, `ENGINE_MARK`, which 0.2.0 skips and its next save drops. So is German,
+    /// `LANGUAGE_MARK`, whichever engine is chosen: no row shows it while the engine is not told it.
+    /// `UMS_MARK` likewise, and as the last: older versions look for theirs in the first two lines.
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
         let ser = |e: toml::ser::Error| Error::new(format!("config: {e}"));
@@ -324,12 +347,20 @@ impl Config {
         if mark {
             plain.engine.name = EngineConfig::default().name;
         }
+        plain.engine.language = Language::default();
+        plain.engine.leave_out_ums = false;
         let mut table = toml::Table::try_from(&plain).map_err(ser)?;
         prune(
             &mut table,
             &toml::Table::try_from(Config::default()).map_err(ser)?,
         );
         let mut text = toml::to_string_pretty(&table).map_err(ser)?;
+        if self.engine.leave_out_ums {
+            text.insert_str(0, UMS_MARK);
+        }
+        if self.engine.language == Language::German {
+            text.insert_str(0, LANGUAGE_MARK);
+        }
         if mark {
             text.insert_str(0, ENGINE_MARK);
         }
@@ -361,6 +392,15 @@ impl Config {
     pub fn voice_goes_to(&self) -> Option<&str> {
         let server = self.endpoint.url.as_deref().map(host);
         server.filter(|_| self.engine.name == EngineKind::Endpoint)
+    }
+
+    /// The words whose `said` is replaced: none while the switch is off.
+    pub fn fixed(&self) -> &[Word] {
+        if self.typing.fix_names {
+            &self.words
+        } else {
+            &[]
+        }
     }
 
     /// Where a yap's words go to be tidied, likewise.
@@ -416,14 +456,29 @@ impl Config {
 const ENGINE_MARK: &str = "# Speech engine: cohere (Tap to Yap reads this line; 0.2.0, which does \
 not know this engine, skips it)\n";
 
-/// The engine that `save` put into a comment. A name or a model that the file sets goes first.
-fn marked_engine(text: &str) -> Option<EngineKind> {
+const LANGUAGE_MARK: &str = "# Spoken language: german (Tap to Yap reads this line; older versions, which do \
+not know this setting, skip it)\n";
+
+const UMS_MARK: &str = "# Leave out ums: on (Tap to Yap reads this line; older versions, which do \
+not know this setting, skip it)\n";
+
+/// Take what `save` put into comments, the file's first lines. What the file itself sets goes first: a name or
+/// a model before the engine, a language before the language.
+fn take_marks(text: &str, engine: &mut EngineConfig) {
     let set = |key| {
         toml::from_str::<toml::Table>(text)
             .is_ok_and(|t| t.get("engine").and_then(|e| e.get(key)).is_some())
     };
-    let marked = text.starts_with("# Speech engine: cohere ");
-    (marked && !set("name") && !set("model")).then_some(EngineKind::Cohere)
+    let marked = |mark: &str| text.lines().take(3).any(|line| line.starts_with(mark));
+    if marked("# Speech engine: cohere ") && !set("name") && !set("model") {
+        engine.name = EngineKind::Cohere;
+    }
+    if marked("# Spoken language: german ") && !set("language") {
+        engine.language = Language::German;
+    }
+    if marked("# Leave out ums: on ") && !set("leave_out_ums") {
+        engine.leave_out_ums = true;
+    }
 }
 
 /// Remove every entry of `table` that equals the same entry of `defaults`, and the tables that
@@ -557,6 +612,8 @@ mod tests {
         assert_eq!(cfg.audio.quiet_end.secs(), Some(3.5));
         assert_eq!(cfg.typing.paste_key, PasteKey::CtrlShiftV);
         assert_eq!(cfg.typing.terminals, ["studio.dropdown"]);
+        // Nobody's old `said` begins to replace by itself.
+        assert!(!cfg.typing.fix_names);
         assert_eq!(cfg.ui.popup, PopupStyle::Minimal);
         assert_eq!(cfg.ui.persona.as_deref(), Some("linda"));
         assert_eq!(
@@ -588,6 +645,21 @@ mod tests {
         assert!(Config::from_toml("[engine]\nname = \"vosk\"").is_err());
         // The key never rides in the environment (every child process would get it).
         assert!(Config::from_toml("[endpoint]\nkey_env = \"K\"").is_err());
+    }
+
+    #[test]
+    fn an_unknown_language_is_refused_with_the_list_and_the_file_stays() {
+        let dir = std::env::temp_dir().join(format!("taptoyap-language-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "[engine]\nlanguage = \"french\"\n";
+        std::fs::write(&path, text).unwrap();
+        let err = Config::load(&path).unwrap_err().to_string();
+        for name in ["french", "english", "german"] {
+            assert!(err.contains(name), "{err}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -665,6 +737,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Off, the tidy-up is told every `said` there is, as in 0.3.0.
+    #[test]
+    fn a_clash_under_said_and_a_blank_term_matter_only_while_names_are_fixed() {
+        let dir = std::env::temp_dir().join(format!("taptoyap-clash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let lines = "{\"term\":\"Quorvane\",\"said\":[\"corvane\"]}\n\
+                     {\"term\":\"Zuriqua\",\"said\":[\"corvane\"]}\n{\"term\":\" \"}\n";
+        std::fs::write(dir.join(words::FILE), lines).unwrap();
+        for (on, want) in [(false, (3, 1, 0)), (true, (2, 0, 2))] {
+            std::fs::write(&path, format!("[typing]\nfix_names = {on}\n")).unwrap();
+            let cfg = Config::load(&path).unwrap();
+            let said = cfg.words[1].said.len();
+            assert_eq!((cfg.words.len(), said, cfg.words_skipped.len()), want);
+            // Off, a save takes the line out: a version without the switch does not start with it.
+            cfg.save(&path).unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(saved.contains("fix_names"), on, "{saved}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn load_reads_the_words_file_beside_it_and_save_never_writes_it() {
         let dir = std::env::temp_dir().join(format!("taptoyap-cfgwords-{}", std::process::id()));
@@ -717,6 +811,7 @@ mod tests {
         cfg.engine.model_sha256 = Some("06fc".into());
         cfg.audio.source = Some("mic".into());
         cfg.typing.only_start_window = false;
+        cfg.typing.fix_names = true;
         cfg.trigger.super_double_tap = false;
         cfg.ui.persona = Some("linda".into());
         cfg.ui.tray = false;
@@ -766,6 +861,78 @@ mod tests {
         cfg.engine.name = EngineKind::Whisper;
         cfg.save(&path).unwrap();
         assert_eq!(read(), "[sounds]\nclicks = false\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// No row shows the language while Whisper is chosen, so an older version must not stumble over it.
+    #[test]
+    fn german_is_a_comment_to_older_versions_and_outlasts_a_turn_with_whisper() {
+        let dir = std::env::temp_dir().join(format!("taptoyap-german-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let read = || std::fs::read_to_string(&path).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.engine.language = Language::German;
+        cfg.sounds.clicks = false;
+        for (name, engine) in [
+            (EngineKind::Cohere, ENGINE_MARK),
+            (EngineKind::Whisper, ""),
+            (EngineKind::Cohere, ENGINE_MARK),
+        ] {
+            cfg.engine.name = name;
+            cfg.save(&path).unwrap();
+            let rest = "[sounds]\nclicks = false\n";
+            assert_eq!(read(), format!("{engine}{LANGUAGE_MARK}{rest}"));
+            cfg = Config::load(&path).unwrap();
+            assert_eq!(cfg.engine.name, name);
+            assert_eq!(cfg.engine.language, Language::German);
+        }
+
+        // Written by hand it works, goes before the comment, and becomes one at the next save.
+        for (text, language) in [
+            ("language = \"german\"", Language::German),
+            ("language = \"english\"", Language::English),
+        ] {
+            std::fs::write(&path, format!("{LANGUAGE_MARK}[engine]\n{text}\n")).unwrap();
+            assert_eq!(Config::load(&path).unwrap().engine.language, language);
+            std::fs::write(&path, format!("[engine]\n{text}\n")).unwrap();
+            let by_hand = Config::load(&path).unwrap();
+            assert_eq!(by_hand.engine.language, language);
+            by_hand.save(&path).unwrap();
+            assert!(!read().contains("language ="), "{}", read());
+            assert_eq!(Config::load(&path).unwrap(), by_hand);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An older version does not start with a key it does not know, and finds its own comments in the first two lines
+    /// alone, the engine's in the very first.
+    #[test]
+    fn leaving_out_ums_is_a_comment_to_older_versions_below_the_two_they_read() {
+        let dir = std::env::temp_dir().join(format!("taptoyap-ums-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let read = || std::fs::read_to_string(&path).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.engine.name = EngineKind::Cohere;
+        cfg.engine.language = Language::German;
+        cfg.engine.leave_out_ums = true;
+        cfg.sounds.clicks = false;
+        cfg.save(&path).unwrap();
+        let rest = "[sounds]\nclicks = false\n";
+        let marks = format!("{ENGINE_MARK}{LANGUAGE_MARK}{UMS_MARK}");
+        assert_eq!(read(), format!("{marks}{rest}"));
+        assert_eq!(Config::load(&path).unwrap(), cfg);
+
+        // Written by hand it works, goes before the comment, and becomes one at the next save.
+        for (on, saved) in [(true, UMS_MARK), (false, "")] {
+            let by_hand = format!("{UMS_MARK}[engine]\nleave_out_ums = {on}\n");
+            std::fs::write(&path, by_hand).unwrap();
+            let cfg = Config::load(&path).unwrap();
+            assert_eq!(cfg.engine.leave_out_ums, on);
+            cfg.save(&path).unwrap();
+            assert_eq!(read(), saved);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

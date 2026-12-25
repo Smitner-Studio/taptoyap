@@ -243,19 +243,20 @@ fn listen() -> Result<()> {
     }
 }
 
-/// `taptoyap read`: a recording on stdin, its words on stdout, by the judge and the engine a yap has. No
-/// speech in it is no output. It needs no running app and opens no microphone and no window, so the Mac
-/// app has nothing to lend it.
+/// `taptoyap read`: a recording on stdin, its words on stdout, by the judge, the engine and the rule for names
+/// that a yap has. No speech in it is no output. It needs no running app and opens no microphone and no window,
+/// so the Mac app has nothing to lend it.
 fn read() -> Result<()> {
     let mut clip = Vec::new();
     std::io::stdin().read_to_end(&mut clip)?;
     let sound = capture::parse_wav(&clip).map_err(|e| Error::new(format!("stdin: {e}")))?;
-    let engine = transcribe::build(&Config::load(&config::path()?)?)?;
+    let cfg = Config::load(&config::path()?)?;
+    let engine = transcribe::build(&cfg)?;
     let mut phrases = Phrases::default();
     phrases.push(&sound, false);
     let reading = transcribe::Transcriber::new(engine).finish(sound, phrases.ended());
     if !reading.text.is_empty() {
-        StdoutSink.end(&reading.text);
+        StdoutSink.end(&words::Spelling::new(cfg.fixed()).text(&reading.text));
     }
     match reading.problem {
         Some(p) => Err(Error::new(format!("engine: {p}"))),
@@ -269,8 +270,8 @@ fn read() -> Result<()> {
 fn words() -> Result<()> {
     let path = config::path()?;
     let cfg = config::Config::load(&path).unwrap_or_else(|e| {
-        eprintln!("taptoyap: {e}; the tidy-up and engine below are the defaults");
-        let (words, words_skipped) = words::load(&words::path_beside(&path));
+        eprintln!("taptoyap: {e}; the settings below are the defaults");
+        let (words, words_skipped) = words::load(&words::path_beside(&path), false);
         config::Config {
             words,
             words_skipped,

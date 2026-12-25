@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 # Print the licence notices of every crate built into the x86_64 Linux program, which the release
-# tarball carries beside it. Each text is printed once, under the crates that ship it. A crate that
-# ships no licence file is listed with the licence and the authors it declares.
+# tarball carries beside it, or into what the MANIFEST of another workspace builds for TARGET. Each
+# text is printed once, under the crates that ship it. A crate that ships no licence file is listed
+# with the licence and the authors it declares.
+#
+# Usage: licences.sh [TARGET MANIFEST]
 set -euo pipefail
 
-target=x86_64-unknown-linux-gnu
+target=${1:-x86_64-unknown-linux-gnu}
+project=${2:-Cargo.toml}
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
 
 # `-e normal` leaves out what only builds or tests the program.
-cargo tree --locked -e normal --target "$target" --prefix none -f '{p}' |
+cargo tree --locked --manifest-path "$project" -e normal --target "$target" --prefix none -f '{p}' |
   awk '$1 !~ /^taptoyap/ { sub(/^v/, "", $2); print $1 " " $2 }' | sort -u > "$work/built"
-cargo metadata --locked --format-version 1 --filter-platform "$target" |
+cargo metadata --locked --manifest-path "$project" --format-version 1 --filter-platform "$target" |
   jq -r '.packages[] | [.name + " " + .version, .manifest_path, .license // "see its files",
     (.authors | join(", ") | if . == "" then "Its authors" else . end), .repository // ""] | @tsv' \
     > "$work/all"

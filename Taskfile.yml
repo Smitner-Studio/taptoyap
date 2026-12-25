@@ -80,7 +80,8 @@ tasks:
         set -o pipefail;
         out=$(task --silent try-build | tail -n 1);
         test -x "$out/bin/taptoyap";
-        nix develop .#check -c python3 nix/check/check.py "$out/bin/taptoyap" target/check {{.ENGINE}}
+        nix develop .#{{.WALK | default "check"}} -c python3 nix/check/{{.WALK | default "check"}}.py
+        "$out/bin/taptoyap" target/check {{.ENGINE}}
 
   check-cohere:
     desc: "Linux: `task check` with Cohere as the speech engine, for a runner that takes no variables - task check-cohere"
@@ -89,15 +90,30 @@ tasks:
       - task: check
         vars: { ENGINE: cohere }
 
+  check-hyprland:
+    desc: "Linux: the same app, recording and judges as `task check` on a desk where Hyprland does the work: the double tap of Super by the lines of the Home Manager module, the words into Ghostty, Firefox and an X11 program, the settings; it needs no graphics device and fetches more than `task check` does, so it is for a version that goes out, not for every change - task check-hyprland [ENGINE=cohere]"
+    platforms: [linux]
+    cmds:
+      - task: check
+        vars: { WALK: hyprland }
+
   check-red:
     desc: "Linux: break copies of the committed app on purpose, one way at a time, and fail unless the check goes red on each for that reason (builds the app once per break) - task check-red"
     platforms: [linux]
     cmds:
       - nix develop .#check -c bash nix/check/red.sh
 
+  mac-check:
+    desc: "Linux: clippy for a Mac with Apple silicon, with warnings as errors: does all Rust compile there, the macOS part and the tests too? No C++ is built and nothing is linked or run, so it needs no Mac - task mac-check"
+    platforms: [linux]
+    cmds:
+      - nix develop .#mac -c cargo clippy --locked --all-targets --target aarch64-apple-darwin -- -D warnings
+
   ears-android:
-    desc: "x86-64 Linux: build the ears crate and its tests for a 64-bit Android phone, C++ and all, without running them; fetches Google's NDK (784 MB) into target/ unless ANDROID_NDK names one - task ears-android"
-    platforms: [linux/amd64]
+    desc: "Build the ears' tests and the phone app's libyap.so for a 64-bit Android phone, C++ and all, without running them; on x86-64 Linux it fetches Google's NDK (784 MB) into target/ unless ANDROID_NDK names one, elsewhere ANDROID_NDK must - task ears-android"
+    preconditions: &keyboard
+      - sh: test -d android/engine
+        msg: "the keyboard for Android is not in this copy of the source; task ears-android-check needs only the ears"
     cmds:
       - nix develop .#android -c bash ears/android.sh
 
@@ -110,6 +126,13 @@ tasks:
     cmds:
       - mkdir -p "$TRANSCRIBE_DIR/lib" && echo '{}' > "$TRANSCRIBE_DIR/lib/transcribe-link.json"
       - nix develop .#android -c cargo check --locked --all-targets -p taptoyap-ears --target aarch64-linux-android
+
+  ears-arm:
+    desc: "x86-64 Linux: run the tests of the ears and of the phone's library on an arm64 processor played by qemu, and read a recording there with the phone's model (528 MB, pinned) - task ears-arm"
+    platforms: [linux/amd64]
+    preconditions: *keyboard
+    cmds:
+      - nix develop .#arm -c bash ears/arm.sh
 
   size:
     desc: "Print the repo's size (Rust lines, direct and locked crates) so every merge sees its growth - task size"

@@ -18,13 +18,15 @@ use crate::event::{Bus, Event, State};
 use crate::phrase::{Phrases, Spans};
 use crate::tap::{Missed, Tap};
 use crate::tidy::Tidy;
-use crate::transcribe::{self, Engine, Reading, Transcriber};
+use crate::transcribe::{self, Engine, Reading, Transcriber, Words};
 use crate::typing::Sink;
+use crate::words::Spelling;
 use crate::{Error, Result};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How long a yap waits for its first word: a person taps, and then thinks.
 const FIRST_WORD: Duration = Duration::from_secs(10);
@@ -53,10 +55,14 @@ const OFF: &str = "It's off. The lemon switches it on";
 /// What comes this soon after a yap began, by whatever trigger, still belongs to the gesture that began it
 /// and does not end it: a third press of the key, a tap told twice. It counts from the beginning and not
 /// from the last press, so nobody who drums on the key holds the yap open; and from when the taps were made, not
-/// when the core came to them, since a whole yap can queue up behind a long final reading. The one exception is the mute of an
+/// when the core came to them, since a whole yap can queue up behind a long final reading: a press of the key says
+/// itself when it was, so that a computer that stalls makes none late. The one exception is the mute of an
 /// earbud whose own microphone records (`AudioTx::end`): macOS holds the app muted from then on, and a yap that
 /// went on would hear nothing, with no sign of it.
 pub const GESTURE: Duration = Duration::from_millis(300);
+/// A tap that comes right on a word waits for its end, but no longer than this: many a person taps while the last word fades, and
+/// what was said before the tap can still be on its way from the microphone. Counted on public recordings.
+const HEAR_ON: Duration = Duration::from_millis(300);
 /// An earbud's tap that ends a yap younger than this is logged: it is somebody's short "okay", or one tap
 /// that arrived twice.
 const YOUNG: Duration = Duration::from_secs(1);
@@ -64,7 +70,8 @@ const YOUNG: Duration = Duration::from_secs(1);
 /// What asked for a yap to begin or end, as the log names it.
 #[derive(Clone, Copy)]
 enum By {
-    Key,
+    /// With the stamp of the tap (`tap.rs`).
+    Key(u64),
     Earbud,
     /// A menu, a bind or a script.
     Toggle,
@@ -73,7 +80,7 @@ enum By {
 impl std::fmt::Display for By {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            By::Key => "a tap of the key",
+            By::Key(_) => "a tap of the key",
             By::Earbud => "a tap of the earbud",
             By::Toggle => "a toggle",
         })
@@ -204,11 +211,14 @@ struct Yap {
     loud: (f64, u32),
     /// When audio last arrived (wall clock: a stall is the one thing audio time cannot show).
     last_audio: Instant,
-    /// When the tap that began it was made, which can be before the core could begin it.
+    /// What began it, and when that was made, which can be before the core could begin it.
+    by: By,
     asked: Instant,
     /// Listening for the settings window: no state change, no click, no text, and no end of its
     /// own in the quiet.
     hearing: bool,
+    /// When the tap came that it goes on after (`hear_out`).
+    tapped: Option<Instant>,
 }
 
 impl Yap {
@@ -224,6 +234,9 @@ impl Yap {
 }
 
 struct Core {
+    rx: Receiver<Msg>,
+    /// What came while a word was heard out.
+    later: VecDeque<Msg>,
     parts_load: Box<dyn Fn() -> Result<Config> + Send>,
     build: Build,
     sink: Box<dyn Sink>,
@@ -231,6 +244,7 @@ struct Core {
     transcriber: Option<Transcriber>,
     capture: Box<dyn Capture>,
     cfg: Arc<Config>,
+    spelling: Spelling,
     tidy: Option<Tidy>,
     rebuild: bool,
     bus: Bus,
@@ -242,8 +256,10 @@ struct Core {
     missed: Missed,
     /// When the last yap that ended by itself was through: whatever was asked before that was meant for it.
     by_itself: Option<Instant>,
-    /// When the tap that ended the last yap was made.
+    /// When a tap ended the last yap: once its word was heard out.
     ended: Option<Instant>,
+    /// When the last yap ended, by the clock that goes on while the computer sleeps: for the log.
+    last: Option<SystemTime>,
 }
 
 /// Start the core thread. The state begins `Idle` (armed). The `JoinHandle` ends only if the
@@ -252,6 +268,9 @@ pub fn spawn(parts: Parts, bus: Bus) -> Result<(Handle, JoinHandle<()>)> {
     let (engine, capture) = (parts.build)(&parts.config).map_err(|e| e.say(NO_ENGINE))?;
     let (tx, rx) = channel();
     let core = Core {
+        rx,
+        later: VecDeque::new(),
+        spelling: Spelling::new(parts.config.fixed()),
         tidy: Tidy::new(&parts.config),
         cfg: Arc::new(parts.config),
         parts_load: parts.load,
@@ -269,20 +288,32 @@ pub fn spawn(parts: Parts, bus: Bus) -> Result<(Handle, JoinHandle<()>)> {
         missed: Missed::default(),
         by_itself: None,
         ended: None,
+        last: None,
     };
     core.bus.publish(Event::State(State::Idle));
-    let join = std::thread::spawn(move || core.run(rx));
+    let join = std::thread::spawn(move || core.run());
     Ok((Handle { tx }, join))
 }
 
 impl Core {
-    fn run(mut self, rx: Receiver<Msg>) {
+    fn run(mut self) {
+        let mut ran = false;
         loop {
+            // What a running yap kept from being built again is built behind it, not at the next tap: people speak the
+            // moment they tap.
+            if std::mem::replace(&mut ran, self.yap.is_some())
+                && self.yap.is_none()
+                && let Err(e) = self.rebuilt()
+            {
+                self.error(e.to_string());
+            }
             // Only a running yap can stall, so with none the core sleeps until a message.
-            let msg = if self.yap.is_some() {
-                rx.recv_timeout(STALL_CHECK)
+            let msg = if let Some(msg) = self.later.pop_front() {
+                Ok(msg)
+            } else if self.yap.is_some() {
+                self.rx.recv_timeout(STALL_CHECK)
             } else {
-                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
             let msg = match msg {
                 Ok(msg) => msg,
@@ -300,7 +331,7 @@ impl Core {
                 Msg::Hear(true) => {
                     if self.yap.is_none()
                         && self.state == State::Idle
-                        && let Err(e) = self.begin(true, Instant::now())
+                        && let Err(e) = self.begin(true, By::Toggle, Instant::now())
                     {
                         self.refused(&e);
                     }
@@ -310,7 +341,7 @@ impl Core {
                 Msg::EndYap { yap } => {
                     if self.yap.as_ref().is_some_and(|y| y.id == yap && !y.hearing) {
                         self.ended = Some(Instant::now());
-                        self.end();
+                        self.end_by_hand();
                     }
                 }
                 Msg::CaptureFailed { yap, error } => {
@@ -396,23 +427,26 @@ impl Core {
             // A down can complete a pair too: an up that arrived before it was waiting.
             (Command::TapDown(ms) | Command::TapUp(ms), state) => {
                 let listening = state == State::Listening;
-                let toggle = match cmd {
+                let tapped = match cmd {
                     Command::TapDown(_) => {
+                        if let Some(yap) = &mut self.yap {
+                            yap.phrases.key_down();
+                        }
                         self.missed.down(ms);
                         self.tap.down(ms, listening)
                     }
                     _ => {
-                        let toggle = self.tap.up(ms, listening);
-                        let why = self.missed.up(ms, toggle, listening);
+                        let tapped = self.tap.up(ms, listening);
+                        let why = self.missed.up(ms, tapped.is_some(), listening);
                         // Elsewhere each event is a process of its own, and they arrive in any order.
                         if let Some(why) = why.filter(|_| cfg!(target_os = "macos")) {
                             eprintln!("taptoyap: {why}");
                         }
-                        toggle
+                        tapped
                     }
                 };
-                if toggle {
-                    return self.toggle(By::Key, asked);
+                if let Some(at) = tapped {
+                    return self.toggle(By::Key(at), asked);
                 }
             }
             (Command::Reload, _) => {
@@ -443,30 +477,53 @@ impl Core {
             State::Off if matches!(by, By::Toggle) => self.bus.publish(Event::Unheard(OFF)),
             State::Idle if self.told_again(by, asked) || self.meant_to_end(by, asked) => {}
             State::Idle => {
-                if let Err(e) = self.begin(false, asked) {
+                if let Err(e) = self.begin(false, by, asked) {
                     self.refused(&e);
                     return Reply::Err(e.to_string());
                 }
             }
             State::Listening if self.ends(by, asked) => {
-                self.ended = Some(asked);
-                self.end();
+                self.hear_out();
+                self.ended = Some(Instant::now());
+                if self.yap.is_some() {
+                    self.end_by_hand();
+                }
             }
             _ => {}
         }
         Reply::Ok(self.status())
     }
 
-    /// Whether this is the earbud's tap that ended the last yap, told once more: macOS can bring one tap several
-    /// times, and an even number of them must not open the microphone again. A key, a menu and a script are
-    /// told once.
+    /// A tap that comes right on a word (`Phrases::in_word`) waits for its end, by the sound that arrives, or by the clock if none
+    /// does any more. Whatever else is asked for waits, too, as it does behind the final reading: macOS can tell one tap of an
+    /// earbud several times.
+    fn hear_out(&mut self) {
+        let from = self.yap.as_ref().map_or(0, |yap| yap.phrases.pushed());
+        while let Some(yap) = &mut self.yap
+            && yap.phrases.in_word()
+            && length(yap.phrases.pushed() - from) < HEAR_ON
+        {
+            yap.tapped.get_or_insert_with(Instant::now);
+            let silent = yap.last_audio.elapsed();
+            match self.rx.recv_timeout(HEAR_ON.saturating_sub(silent)) {
+                Ok(Msg::Audio { yap, samples }) => self.audio(yap, &samples),
+                Ok(msg) => self.later.push_back(msg),
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Whether this still belongs to the tap that ended the last yap. It does, whoever asked, if it came while the last word was
+    /// heard out: the person saw no end yet and pressed again. And an earbud's does for a moment more: macOS can bring one tap
+    /// several times, and an even number of them must not open the microphone again.
     fn told_again(&self, by: By, asked: Instant) -> bool {
-        let since = self.ended.map(|at| asked.saturating_duration_since(at));
-        let again = matches!(by, By::Earbud) && since.is_some_and(same_gesture);
+        let Some(ended) = self.ended else {
+            return false;
+        };
+        let since = asked.saturating_duration_since(ended);
+        let again = asked < ended || matches!(by, By::Earbud) && same_gesture(since);
         if again {
-            eprintln!(
-                "taptoyap: a tap of the earbud began no yap: it came with the one that ended the last"
-            );
+            eprintln!("taptoyap: {by} began no yap: it came with the one that ended the last");
         }
         again
     }
@@ -489,7 +546,10 @@ impl Core {
         let Some(yap) = &self.yap else {
             return true;
         };
-        let since = asked.saturating_duration_since(yap.asked);
+        let since = match (yap.by, by) {
+            (By::Key(began), By::Key(at)) => Duration::from_millis(at.saturating_sub(began)),
+            _ => asked.saturating_duration_since(yap.asked),
+        };
         if same_gesture(since) {
             eprintln!(
                 "taptoyap: {by} did not end the yap: it came {} ms after the beginning, {} is the least",
@@ -514,18 +574,19 @@ impl Core {
         true
     }
 
-    /// Quiet settings, the tidy-up and the typing mode apply now; a change `Build` can read (see
-    /// `needs_rebuild`) is rebuilt now, or at the next yap when one is running.
+    /// Quiet settings, the words' `said`, the tidy-up and the typing mode apply now; a change `Build` can read (see
+    /// `needs_rebuild`) is rebuilt now, or as soon as the yap that is running is over.
     fn reload(&mut self) -> Result<()> {
         let new = (self.parts_load)()?;
         if needs_rebuild(&self.cfg, &new) {
             self.rebuild = true;
         }
+        self.spelling = Spelling::new(new.fixed());
         self.tidy = Tidy::new(&new);
         self.cfg = Arc::new(new);
         self.bus.publish(Event::Config(self.cfg.clone()));
         // A model takes seconds to load, and the person taps and speaks the moment they are ready:
-        // load it now, while nobody is speaking, unless a yap is running (it waits for its end).
+        // load it now, while nobody is speaking, unless a yap is running (`run` does it behind that one).
         if self.yap.is_none() {
             self.rebuilt()?;
         }
@@ -561,6 +622,7 @@ impl Core {
                 .to_string(),
             words: self.cfg.words.len(),
             skipped: self.cfg.words_skipped.len(),
+            names: self.cfg.typing.fix_names,
             first_skip: self.cfg.words_skipped.first().cloned(),
             earbud: cfg!(target_os = "macos")
                 && self.cfg.trigger.bluetooth_tap
@@ -578,7 +640,7 @@ impl Core {
     }
 
     /// A yap begins, or with `hearing` the settings window starts listening (see `Handle::hear`).
-    fn begin(&mut self, hearing: bool, asked: Instant) -> Result<()> {
+    fn begin(&mut self, hearing: bool, by: By, asked: Instant) -> Result<()> {
         self.rebuilt().map_err(|e| e.say(NO_ENGINE))?;
         if self.transcriber.is_none() {
             return Err(Error::new("engine: not built").say(NO_ENGINE));
@@ -599,8 +661,10 @@ impl Core {
             first_word: None,
             loud: (0.0, 0),
             last_audio: Instant::now(),
+            by,
             asked,
             hearing,
+            tapped: None,
         });
         if !hearing {
             // In this order: the pop-up opens on the state, and by then the last yap's words are pasted.
@@ -652,6 +716,10 @@ impl Core {
             }
             _ => Default::default(),
         };
+        let words = Words {
+            sure: self.spelling.shown(words.sure),
+            tentative: self.spelling.shown(words.tentative),
+        };
         if !words.sure.is_empty() || !words.tentative.is_empty() {
             self.bus.publish(Event::Words(words));
         }
@@ -676,6 +744,17 @@ impl Core {
         self.rebuild |= self.transcriber.as_ref().is_some_and(Transcriber::died);
     }
 
+    /// A tap ended the yap: a short one is then judged as a whole, if the engine's words for it are judged too.
+    fn end_by_hand(&mut self) {
+        let transcriber = self.transcriber.as_ref();
+        if transcriber.is_some_and(Transcriber::needs_silence)
+            && let Some(yap) = self.yap.as_mut()
+        {
+            yap.phrases.ended_by_hand();
+        }
+        self.end();
+    }
+
     /// End the yap, and say so when there was nothing in it. If no sound came, a yap younger than `STALL` was
     /// over before its microphone had opened; in a longer one something is wrong with the microphone. Not for
     /// `Off`: whoever switches the app off asked for no words.
@@ -698,18 +777,26 @@ impl Core {
         }
     }
 
-    /// Stop capture, have the engine read the whole yap, tidy it, hand it to the sink once and
-    /// settle in `after`. A part of the reading that failed is reported and its words are the
+    /// Stop capture, have the engine read the whole yap, put its names right, tidy it, hand it to the
+    /// sink once and settle in `after`. A part of the reading that failed is reported and its words are the
     /// preview's (the transcriber's doing); a tidy-up failure keeps the words as heard.
     /// False when no words came of it and nothing was reported either.
     fn end_yap(&mut self, after: State) -> bool {
-        let ended = Instant::now();
+        let tapped = self.yap.as_ref().and_then(|yap| yap.tapped);
+        let ended = tapped.unwrap_or_else(Instant::now);
+        let on = tapped.map_or(String::new(), |tap| {
+            format!(", {} ms behind its tap", tap.elapsed().as_millis())
+        });
         let (quiet, first, loud) = self.yap.as_ref().map_or((Duration::ZERO, None, None), |y| {
             (y.phrases.quiet(), y.first_word, loudness(y.loud))
         });
         let loud = loud.map_or(String::new(), |db| format!(", speech at {db:.0} dBFS"));
-        let first = first.map_or("no words heard".to_string(), |samples| {
-            format!("first words by {:.1} s", length(samples).as_secs_f32())
+        let over = self.yap.as_ref().and_then(|y| y.phrases.over_room());
+        let over = over.map_or(String::new(), |db| format!(", {db:.0} dB over the room"));
+        let last = self.last.replace(SystemTime::now());
+        let last = last.map_or(", the first".to_string(), |at| {
+            let minutes = at.elapsed().unwrap_or_default().as_secs() / 60;
+            format!(", {minutes} min after the last")
         });
         self.set(State::Finishing);
         if let Some(y) = self.yap.as_mut() {
@@ -722,9 +809,19 @@ impl Core {
         } = match (self.yap.as_mut(), self.transcriber.as_mut()) {
             (Some(yap), Some(t)) => {
                 let sound = std::mem::take(&mut yap.sound);
-                t.finish(sound, yap.phrases.ended())
+                if yap.phrases.short() {
+                    let speech = yap.phrases.short_speech(&sound);
+                    t.finish_short(sound, speech)
+                } else {
+                    t.finish(sound, yap.phrases.ended())
+                }
             }
             _ => Reading::default(),
+        };
+        let first = match first {
+            Some(samples) => format!("first words by {:.1} s", length(samples).as_secs_f32()),
+            None if heard.is_empty() => "no words heard".to_string(),
+            None => "a short word found at the end".to_string(),
         };
         let told = problem.is_some() || !heard.is_empty();
         if let Some(p) = problem {
@@ -734,6 +831,8 @@ impl Core {
         // A model that took its thread down is loaded again for the next yap.
         self.rebuild |= self.transcriber.as_ref().is_some_and(Transcriber::died);
         if self.yap.take().is_some() && !heard.is_empty() {
+            // Before the tidy-up, so that it reads the right names and a failing one loses none.
+            let heard = self.spelling.text(&heard);
             let tidied = self.tidy.as_ref().map(|t| t.run(&heard));
             let text = match tidied {
                 Some(Ok(text)) => text,
@@ -748,7 +847,7 @@ impl Core {
         // Three seconds of quiet before the end of a yap that was ended by hand: its tap was lost.
         let (quiet, text) = (quiet.as_secs_f32(), ended.elapsed().as_millis());
         eprintln!(
-            "taptoyap: a yap ended after {quiet:.1} s of quiet, {first}{loud}: {times}, done {text} ms after the end"
+            "taptoyap: a yap ended after {quiet:.1} s of quiet{on}, {first}{loud}{over}{last}: {times}, done {text} ms after the end"
         );
         self.set(after);
         told
@@ -855,8 +954,10 @@ mod tests {
                 first_word: None,
                 loud: (0.0, 0),
                 last_audio: Instant::now(),
+                by: By::Toggle,
                 asked: Instant::now(),
                 hearing,
+                tapped: None,
             };
             // A minute of a second of speech and a second of quiet in turn, told apart by where it was said.
             let said = |i: usize| [0.14, 0.001][i / 16_000 % 2] * (i as f32 * 0.3).sin();

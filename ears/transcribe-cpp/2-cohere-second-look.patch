@@ -1,0 +1,313 @@
+Part 2 of 3, against transcribe-cpp-sys 0.6.0 with 1-cohere-bonus.patch. Apply at the crate's root with patch -p1.
+
+The second look: after the reading, a single word near in spelling to a listed one is swapped for it if the decoder
+finds the whole text with the listed word likelier, counting the bonus of part 1.
+
+Taken from https://github.com/glimpse-hq/transcribe.cpp (MIT, see the notice below), commits:
+  0cc80ff01b726ee738cb306502c84ef8939ee2fd
+  6ded4472af250f0dcd7f25607db18e865752fd63
+Changed against them, two lines. A word that has the letters of a listed one stays as it was written, in whatever capitals. It may be
+an everyday word, "mesh" where Mesh is listed, and no sound tells the two apart. And only the first 12 near words of a text are
+looked at, since each costs a pass over the whole text; a 13th stays as it was written.
+
+MIT License
+
+Copyright (c) 2026 The transcribe.cpp authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- a/src/arch/cohere_v2/model.cpp
++++ b/src/arch/cohere_v2/model.cpp
+@@ -90,6 +90,10 @@
+ 
+ namespace {
+ 
++size_t n_code_points(const std::string & s) {
++    return static_cast<size_t>(std::count_if(s.begin(), s.end(), [](char ch) { return (ch & 0xC0) != 0x80; }));
++}
++
+ constexpr const char * kTag = "cohere_v2";
+ 
+ // ggml-cpu's llamafile sgemm (F32 x F32, contiguous src1) needs >= 4 src1
+@@ -490,6 +494,19 @@
+ // public recordings: 2 mends fewer names, 6 and more write names nobody said.
+ constexpr float kBoostScore = 4.0f;
+ 
++// The boost only helps once the model has begun a term, and the model often
++// spells a heard term the common way ("Grok" for "Groq"). After decoding, a
++// word this close to a term is swapped for it when the decoder scores the
++// swapped transcript higher, counting the bonus the boost gives the term.
++constexpr double kRespellMinSimilarity = 0.7;
++
++struct respell_term {
++    std::string          text;    // the term as written
++    std::string          key;     // its normalize_ctc_text
++    std::vector<int32_t> ids;     // its tokens
++    double               credit;  // kBoostScore per token after the first
++};
++
+ struct RunConfig {
+     std::vector<int32_t>      prompt;
+     std::string               language;  // a code, or "auto"
+@@ -498,6 +515,7 @@
+     int                       cap     = 0;  // total sequence cap (prompt included)
+     ggml_type                 kv_type = GGML_TYPE_F32;
+     transcribe::PhraseBoost   boost;        // run_params vocabulary; empty = plain greedy
++    std::vector<respell_term> respell;      // its single-word terms
+ 
+     bool want_words() const { return ts_kind == TRANSCRIBE_TIMESTAMPS_WORD; }
+ };
+@@ -602,6 +620,11 @@
+         }
+         if (lead < ids.size()) {
+             phrases.emplace_back(ids.begin() + static_cast<std::ptrdiff_t>(lead), ids.end());
++            const std::string term = params->vocabulary[i];
++            const std::string key  = normalize_ctc_text(term, true, "");
++            if (!key.empty() && key.find(' ') == std::string::npos && n_code_points(key) == n_code_points(term)) {
++                rc.respell.push_back({ term, key, ids, kBoostScore * static_cast<double>(ids.size() - lead - 1) });
++            }
+         }
+     }
+     rc.boost.build(phrases, kBoostScore);
+@@ -842,12 +865,13 @@
+ };
+ 
+ struct DecodeRequest {
+-    const std::vector<int32_t> * prompt    = nullptr;
+-    const PhraseBoost *          boost     = nullptr;
+-    int                          cap       = 0;
+-    ggml_type                    kv_type   = GGML_TYPE_F32;
+-    DumpLevel                    dump      = DumpLevel::None;  // single stream only
+-    bool                         long_form = false;
++    const std::vector<int32_t> *      prompt    = nullptr;
++    const PhraseBoost *               boost     = nullptr;
++    const std::vector<respell_term> * respell   = nullptr;
++    int                               cap       = 0;
++    ggml_type                         kv_type   = GGML_TYPE_F32;
++    DumpLevel                         dump      = DumpLevel::None;  // single stream only
++    bool                              long_form = false;
+ };
+ 
+ KvCache * ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n_ctx, int T, ggml_type type) {
+@@ -866,6 +890,121 @@
+     return c.get();
+ }
+ 
++// Teacher-forced log-probability of `gen` + eos after `prompt`, on cache `c`
++// with its cross K/V set; -inf when it cannot run.
++double forced_logprob(CohereV2Session *            s,
++                      CohereV2Model *              m,
++                      KvCache *                    c,
++                      const std::vector<int32_t> & prompt,
++                      const std::vector<int32_t> & gen,
++                      int                          cap) {
++    const HParams &      hp  = m->hparams;
++    std::vector<int32_t> seq = prompt;
++    seq.insert(seq.end(), gen.begin(), gen.end());
++    const int n = static_cast<int>(seq.size());
++    const int P = static_cast<int>(prompt.size());
++    if (P == 0 || n > cap || new_compute_ctx(s, 65536, 16384) != TRANSCRIBE_OK) {
++        return -INFINITY;
++    }
++    std::vector<DecStream> one{
++        DecStream{ c, 0 }
++    };
++    DecodeOptions opt;
++    opt.n_tok      = n;
++    DecodeGraph dg = build_decode_graph(s->compute_ctx, m->weights, hp, one, opt);
++    if (alloc_and_compute(
++            s, dg.graph, [&]() { fill_decode_inputs(dg, hp, one, n, seq); }, "respell") != TRANSCRIBE_OK) {
++        return -INFINITY;
++    }
++    const size_t       V = static_cast<size_t>(hp.vocab_size);
++    std::vector<float> lg(static_cast<size_t>(n - P + 1) * V);
++    ggml_backend_tensor_get(dg.logits, lg.data(), static_cast<size_t>(P - 1) * V * sizeof(float),
++                            lg.size() * sizeof(float));
++    double sum = 0.0;
++    for (int i = P - 1; i < n; ++i) {
++        const float * row  = lg.data() + static_cast<size_t>(i - P + 1) * V;
++        const int32_t next = i + 1 < n ? seq[static_cast<size_t>(i) + 1] : hp.eos_id;
++        const float   mx   = *std::max_element(row, row + V);
++        double        z    = 0.0;
++        for (size_t k = 0; k < V; ++k) {
++            z += std::exp(static_cast<double>(row[k] - mx));
++        }
++        sum += static_cast<double>(row[next] - mx) - std::log(z);
++    }
++    return sum;
++}
++
++// Swaps near spellings of dictionary terms in `gen` (see respell_term).
++// Returns false when the caller asked to stop.
++bool respell_stream(CohereV2Session *      s,
++                    CohereV2Model *        m,
++                    KvCache *              c,
++                    const DecodeRequest &  req,
++                    std::vector<int32_t> & gen) {
++    struct candidate {
++        size_t               a, b;  // the word's letter tokens [a, b)
++        const respell_term * term;
++    };
++
++    const auto starts_word = [&](int32_t id) {
++        return m->text.token(id).rfind("\xE2\x96\x81", 0) == 0;
++    };
++    std::vector<candidate> cands;
++    for (size_t a = 0; a < gen.size() && cands.size() < 12;) {  // each costs a pass over the text; a 13th stays as written
++        size_t end = a + 1;
++        while (end < gen.size() && !starts_word(gen[end])) {
++            ++end;
++        }
++        size_t b = end;
++        while (b > a + 1 && normalize_ctc_text(m->text.token(gen[b - 1]), true, "").empty()) {
++            --b;
++        }
++        const std::string word = py_strip(m->text.decode(gen.data() + a, b - a));
++        const std::string key  = normalize_ctc_text(word, true, "");
++        if (starts_word(gen[a]) && !key.empty() && n_code_points(key) == n_code_points(word)) {
++            const respell_term * best = nullptr;
++            double               sim  = kRespellMinSimilarity;
++            for (const auto & t : *req.respell) {
++                if (key == t.key) {  // the term, or its letters in other capitals, "mesh" for Mesh: the word stays
++                    best = nullptr;
++                    break;
++                }
++                const double v = respelling_similarity(key, t.key);
++                if (v > sim || (best == nullptr && v == sim)) {
++                    best = &t;
++                    sim  = v;
++                }
++            }
++            if (best != nullptr) {
++                cands.push_back({ a, b, best });
++            }
++        }
++        a = end;
++    }
++    if (cands.empty()) {
++        return true;
++    }
++    if (s->poll_abort()) {
++        return false;
++    }
++    double base = forced_logprob(s, m, c, *req.prompt, gen, req.cap);
++    // Right to left, so the offsets of the words before stay valid.
++    for (auto it = cands.rbegin(); it != cands.rend() && std::isfinite(base); ++it) {
++        std::vector<int32_t> alt(gen.begin(), gen.begin() + static_cast<std::ptrdiff_t>(it->a));
++        alt.insert(alt.end(), it->term->ids.begin(), it->term->ids.end());
++        alt.insert(alt.end(), gen.begin() + static_cast<std::ptrdiff_t>(it->b), gen.end());
++        if (s->poll_abort()) {
++            return false;
++        }
++        const double score = forced_logprob(s, m, c, *req.prompt, alt, req.cap);
++        if (score - base + it->term->credit > 0.0) {
++            gen.swap(alt);
++            base = score;
++        }
++    }
++    return true;
++}
++
+ // Runs the prompt prefill and greedy steps for every stream (encs[i] ->
+ // cache i). Stops a stream at eos or when its sequence reaches req.cap
+ // (truncated). Polls cancellation between steps; on abort returns
+@@ -1116,6 +1255,14 @@
+         active.swap(still);
+     }
+ 
++    if (req.respell != nullptr && !req.respell->empty()) {
++        for (int b = 0; b < B; ++b) {
++            if (outs[b].eos && !respell_stream(s, m, streams[b].cache, req, outs[b].generated)) {
++                return TRANSCRIBE_ERR_ABORTED;
++            }
++        }
++    }
++
+     // ---- teacher-forced logits (debug, full level, single stream) ----
+     if (single && !req.long_form && req.dump >= DumpLevel::Full) {
+         // One prefill pass over sequence[:-1], sequence = prompt + generated
+@@ -1345,6 +1492,7 @@
+         DecodeRequest          dr;
+         dr.prompt    = &rc.prompt;
+         dr.boost     = &rc.boost;
++        dr.respell   = &rc.respell;
+         dr.cap       = rc.cap;
+         dr.kv_type   = rc.kv_type;
+         dr.dump      = dump;
+@@ -1522,6 +1670,7 @@
+         DecodeRequest          dr;
+         dr.prompt          = &rc.prompt;
+         dr.boost           = &rc.boost;
++        dr.respell         = &rc.respell;
+         dr.cap             = rc.cap;
+         dr.kv_type         = rc.kv_type;
+         const auto    st   = decode_streams(s, m, ep, dr, outs);
+--- a/src/arch/cohere_v2/text.cpp
++++ b/src/arch/cohere_v2/text.cpp
+@@ -1166,6 +1166,35 @@
+     return out;
+ }
+ 
++double respelling_similarity(const std::string & word, const std::string & term) {
++    const std::vector<uint32_t> a = to_cps(word);
++    const std::vector<uint32_t> b = to_cps(term);
++    if (a.empty() || b.empty() || a[0] != b[0]) {
++        return 0.0;
++    }
++    if (a == b) {
++        return 1.0;
++    }
++    const size_t n = std::min(a.size(), b.size());
++    if (std::equal(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(n), b.begin())) {
++        return 0.0;
++    }
++    std::vector<size_t> row(b.size() + 1);
++    for (size_t j = 0; j <= b.size(); ++j) {
++        row[j] = j;
++    }
++    for (size_t i = 1; i <= a.size(); ++i) {
++        size_t diag = row[0];
++        row[0]      = i;
++        for (size_t j = 1; j <= b.size(); ++j) {
++            const size_t up = row[j];
++            row[j]          = std::min({ row[j] + 1, row[j - 1] + 1, diag + (a[i - 1] != b[j - 1] ? 1 : 0) });
++            diag            = up;
++        }
++    }
++    return 1.0 - static_cast<double>(row[b.size()]) / static_cast<double>(std::max(a.size(), b.size()));
++}
++
+ bool is_chinese_or_japanese_script(const std::string & text) {
+     size_t letters = 0, cjk = 0;
+     for (size_t i = 0; i < text.size();) {
+--- a/src/arch/cohere_v2/text.h
++++ b/src/arch/cohere_v2/text.h
+@@ -120,6 +120,12 @@
+ // "auto" or "" (None).
+ std::string normalize_ctc_text(const std::string & text, bool keep_spaces, const std::string & language);
+ 
++// How close `word` is to `term` (both normalize_ctc_text keys) as a
++// misspelling of it: 1 - edit distance / longer length over code points; 0
++// when the first characters differ or one is a prefix of the other (an
++// inflected form already holds the term).
++double respelling_similarity(const std::string & word, const std::string & term);
++
+ // `_is_chinese_or_japanese_script(text)`.
+ bool is_chinese_or_japanese_script(const std::string & text);
+ 

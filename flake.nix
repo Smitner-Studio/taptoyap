@@ -62,6 +62,23 @@
         pkgs.vulkan-loader
       ];
       nativeEnv.TRANSCRIBE_CMAKE_ARGS = "-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON";
+      # transcribe.cpp's crate, by the checksum it has in Cargo.lock, with the patches of ears/transcribe-cpp,
+      # so that Cohere is told the listed words. Cargo takes it in the crate's place ("paths"), and Cargo.lock stays as it is.
+      speechFor =
+        pkgs:
+        pkgs.applyPatches {
+          name = "transcribe-cpp-sys-0.6.0";
+          src = pkgs.fetchurl {
+            name = "transcribe-cpp-sys-0.6.0.tar.gz";
+            url = "https://static.crates.io/crates/transcribe-cpp-sys/transcribe-cpp-sys-0.6.0.crate";
+            sha256 = "7f20aca77f01e07a7080ee850286b03518e65514b7478348287d2c7a7c69473e";
+          };
+          patches = [
+            ./ears/transcribe-cpp/1-cohere-bonus.patch
+            ./ears/transcribe-cpp/2-cohere-second-look.patch
+            ./ears/transcribe-cpp/4-cohere-relatives.patch
+          ];
+        };
       # The UI's native pieces (GPUI on Wayland): `build` to compile against, `runtime` to find
       # at run time (GPUI loads Wayland, xkbcommon and Vulkan with dlopen).
       uiNative = pkgs: {
@@ -110,6 +127,7 @@
               ];
             };
             strictDeps = true;
+            cargoExtraArgs = "--locked --config 'paths=[\"${speechFor pkgs}\"]'";
             # The tests run in `task test`; building the package does not run them again.
             doCheck = false;
             nativeBuildInputs = nativeDeps pkgs;
@@ -170,11 +188,13 @@
               # libraries GPUI opens at run time.
               postInstall = ''
                 install -Dm644 ${./share/applications/taptoyap.desktop} $out/share/applications/taptoyap.desktop
-                install -Dm644 ${./share/icons/hicolor/scalable/apps/taptoyap.svg} $out/share/icons/hicolor/scalable/apps/taptoyap.svg
+                install -Dm644 ${./share/icons/hicolor/512x512/apps/taptoyap.png} $out/share/icons/hicolor/512x512/apps/taptoyap.png
                 wrapProgram $out/bin/taptoyap \
                   --set-default TAPTOYAP_MODEL_DIR ${models.dir} \
                   --prefix PATH : ${pkgs.lib.makeBinPath runtimeTools} \
                   --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath ui.runtime}
+                # The patched library and no other: a word its second look leaves in the program.
+                grep -q respell $out/bin/.taptoyap-wrapped
               '';
               meta = {
                 description = cargoToml.package.description;
@@ -195,6 +215,11 @@
           ui = uiNative pkgs;
           inherit (pkgs.stdenv.hostPlatform) isLinux;
           inherit (pkgs.lib) optionalAttrs optionals;
+          # 11 s of a speech of 1961, in the public domain.
+          clip = pkgs.fetchurl {
+            url = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/2eeeba56e9edd762b4b38467bab96c2517163158/samples/jfk.wav";
+            sha256 = "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e";
+          };
         in
         {
           default = pkgs.mkShell {
@@ -226,9 +251,11 @@
             # time; `task try` runs the packaged build, which carries them all.
             TAPTOYAP_MODEL_DIR = (import ./nix/models.nix { inherit pkgs; }).devDir;
             LD_LIBRARY_PATH = if isLinux then pkgs.lib.makeLibraryPath ui.runtime else null;
+            # What .cargo/config.toml names. The path of the store, not of a home folder, is what the program then holds.
+            shellHook = ''
+              mkdir -p target && ln -sfn ${speechFor pkgs} target/speech
+            '';
           };
-        }
-        // optionalAttrs isLinux {
           # What `task ears-android` builds with, but for Google's NDK, which it fetches itself.
           android = pkgs.mkShell {
             packages = [
@@ -238,6 +265,31 @@
               pkgs.jq
               pkgs.unzip
             ];
+          };
+        }
+        // optionalAttrs isLinux {
+          # What `task ears-arm` builds for arm64 with, qemu to run it, the phone's model and a recording.
+          arm = pkgs.mkShell {
+            packages = [
+              ((toolchainFor pkgs).override { targets = [ "aarch64-unknown-linux-gnu" ]; })
+              pkgs.cmake
+              pkgs.qemu-user
+            ];
+            ARM_CC = "${pkgs.pkgsCross.aarch64-multiplatform.stdenv.cc}/bin/aarch64-unknown-linux-gnu-";
+            EARS_MODEL = (import ./nix/models.nix { inherit pkgs; }).cohere;
+            EARS_CLIP = clip;
+          };
+          # What `task mac-check` compiles for a Mac with. Two things that only a Mac makes are handed to it: the speech
+          # library's C++, as if it were built, and the file GPUI's build puts its shaders in, empty.
+          mac = pkgs.mkShell {
+            packages = [ ((toolchainFor pkgs).override { targets = [ "aarch64-apple-darwin" ]; }) ];
+            TRANSCRIBE_DIR = pkgs.writeTextDir "lib/transcribe-link.json" "{}";
+            RUSTC_WRAPPER = pkgs.writeShellScript "rustc-wrapper" ''
+              if [ "$CARGO_PKG_NAME" = gpui_platform_apple ] && [ -n "$OUT_DIR" ]; then
+                : > "$OUT_DIR/stitched_shaders.metal"
+              fi
+              exec "$@"
+            '';
           };
           # What `task check` uses the app with (nix/check/check.py): a desk without a screen, a text
           # field, a terminal, OCR for the pop-up, a software Vulkan driver and a recording. A shell of its own,
@@ -266,14 +318,28 @@
                 ''
               )
             ];
-            CHECK_CLIP = pkgs.fetchurl {
-              url = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/2eeeba56e9edd762b4b38467bab96c2517163158/samples/jfk.wav";
-              sha256 = "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e";
-            };
+            CHECK_CLIP = clip;
             CHECK_FONTS = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
             CHECK_BUS = "${pkgs.dbus}/share/dbus-1/session.conf";
             CHECK_VULKAN = "${pkgs.mesa}/share/vulkan/icd.d";
           };
+          # What `task check-hyprland` needs beside that (nix/check/hyprland.py).
+          hyprland = self.devShells.${pkgs.stdenv.hostPlatform.system}.check.overrideAttrs (check: {
+            nativeBuildInputs = check.nativeBuildInputs ++ [
+              pkgs.firefox-unwrapped
+              pkgs.ghostty
+              pkgs.hyprland
+              pkgs.xwayland
+            ];
+            CHECK_BINDS = import ./nix/check/binds.nix {
+              inherit pkgs;
+              module = self.homeManagerModules.default;
+            };
+            CHECK_MESA = pkgs.mesa;
+            CHECK_NODRM = pkgs.runCommandCC "nodrm.so" { } ''
+              $CC -Wall -Wextra -Werror -O1 -shared -fPIC -o $out ${./nix/check/nodrm.c}
+            '';
+          });
         }
       );
 

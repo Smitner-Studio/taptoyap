@@ -2,7 +2,7 @@
 
 A dictation app: tap an earbud or double-tap Super (Command on a Mac), speak, and the words are
 typed into the window you were in. Rust, GPUI for the pop-up, ksni for the tray, transcribe.cpp for
-the speech engines (Whisper by default, Parakeet as an option). Linux on Wayland (NixOS first; no
+the speech engines (Whisper by default; Cohere and Parakeet to choose). Linux on Wayland (NixOS first; no
 X11) and macOS on Apple silicon ("macOS" below). "How the code fits" below maps the code.
 
 ## Small and simple
@@ -23,7 +23,8 @@ Change these only on purpose, never as a side effect.
   macOS has no such binds, so there the app listens for modifier-change events only
   (`NSEventMask::FlagsChanged`): no letter and no other key press ever reaches it. At each change it
   reads macOS's count of key presses and clicks (`CGEventSourceCounterForEventType`), a number that
-  never says which, and nothing more revealing.
+  never says which, and nothing more revealing. It reads the same number around a paste, to know whether the
+  cursor still stands right behind the last yap.
 - The keyboard's media keys are no trigger. macOS cannot tell its play key from an earbud's tap, so
   there the earbud tap is off until chosen.
 - Nothing leaves the machine unless an endpoint is configured, and then only to that address. No
@@ -35,30 +36,46 @@ Change these only on purpose, never as a side effect.
   back; if they did not land, the pop-up says why.
 - It never writes the desktop's own settings (a key, a start at login): the README has the lines, and the person
   or their agent runs them.
-- No hard-coded phrase lists or text patches to hide model mistakes; fix the cause.
+- No hard-coded phrase lists or text patches to hide model mistakes; fix the cause. The one replacement is
+  the person's own, off until they turn on `typing.fix_names`: a whole word they wrote under `said` in
+  `words.jsonl` becomes its `term`, for every engine alike, once, over the final reading. Never by likeness, never guessed, nothing learned by itself.
+  (Cohere is told the `term`s besides, and what it then hears can be a listed name for a word much like it.)
 - The tidy-up through an endpoint fails open: on any error the words as heard are kept.
 
 ## Gates
 
 Inside `nix develop`: `task lint` and `task test`, each with its exit code seen. A build that
-compiles GPUI or transcribe.cpp needs several GB of memory; run one at a time. Every change adds a
-line in `CHANGELOG.md` under Unreleased.
+compiles GPUI or transcribe.cpp needs several GB of memory; run one at a time. Two checkouts never share
+one `CARGO_TARGET_DIR`: cargo tells our own crates apart by time alone there and links the other checkout's
+`ears`. Every change adds a line in `CHANGELOG.md` under Unreleased, one to `android/` in `android/CHANGELOG.md`.
+
+On Linux `task mac-check` says whether the macOS part still compiles, its tests too, with clippy's warnings as errors:
+run it before you push a change to `src/macos`, to code that a Mac shares or to a crate. It needs no Mac, and it links
+and runs nothing: whether the app works there only a Mac can say.
 
 On Linux `task check` uses the packaged app as a person does, with no screen, microphone or graphics
 chip needed (`nix/check/check.py` says how): run it when a change touches the way from captured audio
 to the text field. Its first yaps go through the app's own `pw-cat` and a microphone that PipeWire makes up; the later
 ones, whose times are judged, have a recording in its place (`TAPTOYAP_WAV`). It checks no real microphone, no other
 system's PipeWire (0.3.1 was deaf on Ubuntu 24.04 and green here), no earbud,
-no desktop other than Sway, and, without a graphics chip, no speed. `ENGINE=cohere` walks it with
+no desktop other than Sway, and, without a graphics chip, no speed. `task check-hyprland` walks the app on a Hyprland,
+which presses the paste key itself and gets the double tap from the Home Manager module: run it before a version goes
+out, and when a change touches either. `ENGINE=cohere` walks both with
 another speech engine than the default. It also records every address the app and what it runs call, with
 the config as it comes, and is red on any that is not on this machine. What its first start and the speech library
 print, with no variable of ours set, may hold no word of the yap. A change to that check is
 shown to work by `task check-red`. On a Mac nothing like it runs unseen: `taptoyap run` there puts its
 pop-up and menu bar item on the screen in use.
 
+A version is one commit: the number in `Cargo.toml` and `Cargo.lock`, its block in `CHANGELOG.md`, a newer advisory
+database, every task above green on it. Its tag has `.github/workflows/release.yml` build the Linux download with cargo
+and without Nix, as the README's "Build it yourself" does. So whatever a build needs beside the crates has to be there
+without `nix develop` too, as `ears/transcribe-cpp/fetch.sh` sees to the patched speech library.
+
 This repository is public. Nothing in it names a person, a home directory, a host, a ticket or a
 private tool. The README is the user's whole manual: it says each thing once, and every command in
-it runs as written. Its "Tell your agent" block is copied on the website; change both together.
+it runs as written. What stands above its "Say the thing" is for a stranger with ten seconds; anything
+new goes into the folds below that. Its "Tell your agent" block is copied on the website; change both together.
 
 ## How the code fits
 
@@ -83,7 +100,7 @@ A test sits beside the code it judges; `tests/loop.rs` runs the whole loop on th
 `listen`, `read`, `words`) and wires the parts together: it builds `core::Parts` from the config, starts the
 typist, the clicks, the triggers and the UI, and on Quit waits for the typist to settle. Its seam
 is the control socket for the short-lived verbs. `read` is the shortest way through the app: a WAV on stdin, the
-judge, the engine, the text on stdout, with no core, no tidy-up and no running instance; its text is what a yap
+judge, the engine, the rule for names, the text on stdout, with no core, no tidy-up and no running instance; its text is what a yap
 of the same sound gets, but that no preview stands in when the engine fails. `--version` names the commit as well:
 `TAPTOYAP_COMMIT`, which the flake, `bundle.sh` and the release workflow set when they build; a plain `cargo build` has
 none. No test of its own: `tests/loop.rs` drives the same wiring, and `read` as a program.
@@ -116,22 +133,27 @@ reader's unit test; the stub drives the loop test.
 
 **`ears/`** is a crate of its own, `taptoyap-ears`, for any app that turns speech into words: the judge (`phrase.rs`), the `Engine`
 seam and the local engines behind it (`local.rs`, opened from a `Spec`), the check for nonsense, the calm line of words
-(`steady.rs`), how each word was said (`said.rs`), the words list's format and the one error type. It knows no config, no window and no desktop, and
-it is global in nothing: it starts no thread, writes no file and opens no socket. When a yap is over, the app has the engine forget it (`Engine::forget`), after the words are told. Its features `metal` and `vulkan` choose the graphics chip. `task ears-android` builds it for a phone. When to guess is the caller's. The app takes the crate's names through its own modules (`capture`, `transcribe`, `words`, `phrase`).
+(`steady.rs`), how each word was said (`said.rs`), the words list's format and what puts its names right (`words.rs`), and the one error type. It knows no config, no window and no desktop, and
+it is global in nothing: it starts no thread, writes no file and opens no socket. When a yap is over, the app has the engine forget it (`Engine::forget`), after the words are told. Its features `metal` and `vulkan` choose the graphics chip. `task ears-android` builds it for a phone, in the library the Android app loads (`android/engine/`, a workspace of its own); `task ears-arm` runs both on an arm64 processor. When to guess is the caller's. The app takes the crate's names through its own modules (`capture`, `transcribe`, `words`, `phrase`).
+That library is given the person's list of names with each yap (`Yap::begin`: the text of a words file, or names alone, one to a line, and whether to leave out ums), tells them to the engine before every read (`Engine::expect`) and puts them right by the same rule,
+in the line and in the text, always from the words as they were heard. Without a list nothing is replaced. The list is a part of its yap and never a static, and the engine is told an empty one when the yap is dropped (`yap::forget`), so it is gone with it; a line that cannot be
+read is left out and nobody is told, for an error would quote it (`android/engine/tests/list.rs`).
+What is spoken goes with the yap too (`Yap::language`): English until it is told, German, or either, which the model then finds out for
+each part with a second of speech or more. A change in the middle of a yap reads it again.
 
 **`ears/src/phrase.rs`** is the one judge of speech and quiet, with no model and no I/O. Its seam is
-`Phrases` (`push`, `sealed`, `open`, `paused`, `quiet`, `chunk_talking`, `parts`, `ended`), fed by the core over every chunk, one
+`Phrases` (`push`, `sealed`, `open`, `paused`, `sounds`, `quiet`, `in_word`, `chunk_talking`, `parts`, `hushed`, `key_down`, `ended`), fed by the core over every chunk, one
 per yap. It decides what is a phrase, what is words, and how long the yap has been quiet; a phrase is told as its place in the yap's sound, which the core keeps. Tested
 by its own unit tests on synthetic audio.
 
 **`transcribe/`** owns the yap's way from speech to words, by one path for every engine. Its seam is the ears' `Engine`: `pieces(sound, speech)` names
 what it wants to read of a yap's whole sound and the spans of it in which the judge heard speech, `read(piece) -> text` reads one, each within a bound of its own,
 and `other_pieces` names what is worth a second read, if anything is. One that says `in_parts` reads the judge's finished parts while the yap goes on, and `pieces` names what it reads of the rest. What a model needs beyond that is in its own file, and what the settings, the core and
-`taptoyap words` must know of the engine in use they ask of `mod.rs` (`choices`, `limits`, `untold`, `changed`): no `match` on the
+`taptoyap words` must know of the engine in use they ask of `mod.rs` (`choices`, `languages`, `can_leave_out_ums`, `limits`, `untold`, `changed`): no `match` on the
 engine's kind stands outside `config.rs` and this directory. `Transcriber` (`worker.rs`) is the worker thread that owns the one engine and
 does the yap's reading: previews while it runs, the final reading at the end. How pieces are read and judged for nonsense, and when a yap is read once more, is the ears' (`reading.rs`); the worker gives each piece its time.
-A preview is read with `Engine::hear`, which also gives each word's confidence and place in the audio where the model times its words (`said.rs`; the worker then measures each word's loudness over its place, or, for a model that times none, gives a refresh's new words the loudness of the audio that came in since the last refresh), and the pop-up's line of words (`ui/line.rs`) draws them: the newest words dimmer, a loud word bold, a word the model was unsure of underlined, every word in a slot as wide as its bold form so no change of its look moves it; the typed text is the plain `read`. Engines are
-transcribe.cpp Whisper, Cohere and Parakeet (in the ears, opened from a `Spec`: kind, model file, checksum, words, language, threads; `build` fills it from the config), a server that is asked once, at the end, and hears no
+A preview is read with `Engine::hear`, which also gives each word's confidence and place in the audio where the model times its words (`said.rs`; the worker then measures each word's loudness over its place, or, for a model that times none, gives a refresh's new words the loudness of the audio that came in since the last refresh), and the pop-up's line of words (`ui/line.rs`) draws them: the newest words dimmer, a loud word bold, a word the model was unsure of underlined, every word in a slot as wide as its bold form so no change of its look moves it; the typed text is the plain `read`, which has Cohere leave out its word times, for they are work of their own and change no word (the phone's line draws every word alike, so its guesses are a `read` too). Engines are
+transcribe.cpp Whisper, Cohere and Parakeet (in the ears, opened from a `Spec`: kind, model file, checksum, words, language, whether to leave out ums, threads; `build` fills it from the config), a server that is asked once, at the end, and hears no
 previews (`server.rs`, over the `endpoint/` client), and a stub. Tested by
 the worker's unit tests against engines made of a closure, the server engine's against a one-shot stub server.
 
@@ -143,7 +165,9 @@ was said and takes it only when every difference is on its short list: fillers a
 gone, marks and capitals, a listed name put right (numbers are not read, so "12" for "twelve" is refused). `endpoint/`, a directory of its own, is the OpenAI-compatible client both the tidy-up and the
 server engine use: one authenticated POST, the key read from `key_file` on every call, no socket
 without `endpoint.url`. `words/`, likewise, is the one place `words.jsonl` is read (its lines are parsed in the ears; the first 60 terms are Whisper's and the
-server engine's prompt; the tidy-up takes terms and `said`, and so does its guard); `Config::load` reads it
+server engine's prompt; Cohere leans towards the first 500 while `typing.fix_names` is on, for which its library is patched, `ears/transcribe-cpp`, and a single word that already has a name's letters stays as it wrote it, so a listed "Mesh" makes no name of an ordinary "mesh", and no more than 12 near words of a text get its second look, for each costs a pass over the whole text; a term over 100 letters or with a zero byte is told to no speech model; the tidy-up takes terms and `said`, and so does its guard). What replaces a `said` by its `term` is the ears' too
+(`words/replace.rs`, `Spelling`): the core runs it over the final reading, before the tidy-up, which so reads the right names, and over
+the pop-up's words, sure and guessed; a term that is in the text already is left whole, so a phrase in the list guards the words in it. `Config::load` reads the file
 onto `Config::words`, so a changed file rebuilds like a changed engine. Tested by the tidy-up's unit tests (it is built only when
 asked for, and fails open on a bad status, a bad body, an unfinished answer, a timeout and a closed
 port), the guard's, the key test of `endpoint/` and the words tests (bad lines, the cap, the parser against `words.schema.json`), all against a one-shot stub
@@ -222,7 +246,7 @@ applies the same rule as on Linux. Apple documents that key-related events reach
 app is trusted for accessibility, so Input Monitoring is not asked for. The monitor is installed only
 while the trigger is on, the app is not Off and the trust is there (looked for every 2 s while it is
 missing). A letter pressed in between is invisible by design; that something was pressed shows in macOS's
-count of key-downs and left clicks, read at each change (`presses`), which needs no permission of its
+count of key-downs and clicks of every button, read at each change (`presses`), which needs no permission of its
 own. If it moved since the last change, the taps so far are cancelled. Apple does not count modifiers,
 repeats, or some keyboards' volume and brightness keys. The count is read when the change is handled:
 should the main thread stall between Command going down and that, a key pressed meanwhile is missed.
@@ -280,7 +304,9 @@ and all.
 
 **Differences.** macOS tells nobody that a program read the pasteboard, so a paste whose key went out is
 taken to have landed; only a paste that could not be sent is told as one that was not typed. The start
-window is the start app; Tap to Yap's own window takes no paste. A second `run` is refused instead of replacing the first (there is no
+window is the start app; Tap to Yap's own window takes no paste. A yap that goes on right behind the one before
+begins with a space (`Desk::right_behind`): the same app, and macOS's count of presses is what it was once the last
+paste's own key was in it. No Linux desktop tells an app that much without the keyboard, so there two yaps stand side by side. A second `run` is refused instead of replacing the first (there is no
 `/proc/locks`). The settings window is an ordinary window; closing it hides the app, which gives the
 keyboard back to the app before it. AppKit ends the process when the UI quits, so whatever sends
 `ui::Wake::Quit` waits for the typist first: the menu's Quit raises SIGTERM and takes that road
@@ -308,8 +334,9 @@ server, which the pop-up then says.
 
 ### Config: `$XDG_CONFIG_HOME/taptoyap/config.toml`
 
-Cohere, picked in the settings, is written as a comment in the first line, which `load` reads: 0.2.0
-refuses unknown names and keys and would not start. A name or model that the file sets goes first.
+Cohere, picked in the settings, is written as a comment in the first line, and German as one under it, whichever engine is
+chosen; `load` reads both: older versions refuse unknown names and keys and would not start. A name, model or language that the file sets goes first.
+So is "Leave out ums", under those two: a version that knows them looks no further than the second line.
 
 The settings window owns this file. Home Manager's `programs.taptoyap.settings` only seeds it, once,
 when it is absent (an activation step, no store link), so the app and a hand edit can always write
@@ -318,7 +345,7 @@ option, not something read from the file.
 
 Read at start and on `taptoyap reload`; absent means defaults; unknown fields are an error. The API
 key is never in it: `[endpoint]` names `key_file` (a path, read on every call). Sections: `engine`
-(whisper|cohere|parakeet|endpoint|stub; `model`, and `model_sha256` for a file that is no pinned model), `audio` (`quiet_end` seconds or `"off"`, default 3), `typing`,
+(whisper|cohere|parakeet|endpoint|stub; `model`, and `model_sha256` for a file that is no pinned model; `language` english|german, the two measured with Cohere, which alone is told it; `leave_out_ums`, off, which it alone can), `audio` (`quiet_end` seconds or `"off"`, default 3), `typing`,
 `sounds`, `trigger`, `ui` (`popup` full|minimal; `persona`, read for older files and unused), `tidy` (`on`,
 `prompt`), `endpoint` (`url`, `model`, `key_file`, `timeout_secs`). `trigger` has `bluetooth_tap` and `super_double_tap`.
 
@@ -332,8 +359,8 @@ consumer takes its keys from it, so no key needs a restart:
 
 | Keys | Taken by | Effect |
 |---|---|---|
-| `audio.quiet_end`, `tidy` | core (reload) | at once |
-| `engine`, `audio.source`, `endpoint`, `words.jsonl` | core (reload) | rebuilt at the next yap boundary, but only when the change can reach the engine: `endpoint` for the server engine alone, `words.jsonl` for the engines that are told the words (their prompt is fixed when the engine is built), which is not Cohere nor Parakeet (`transcribe::changed`) |
+| `audio.quiet_end`, `tidy`, `typing.fix_names`, `said` in `words.jsonl` | core (reload) | at once |
+| `engine`, `audio.source`, `endpoint`, `words.jsonl` | core (reload) | rebuilt at the next yap boundary, but only when the change can reach the engine: `endpoint` for the server engine alone, `words.jsonl` for the engines that are told the words (what they are told is fixed when the engine is built), which is not Parakeet, and Cohere only while `typing.fix_names` is on, `engine.language` and `engine.leave_out_ums` for Cohere alone (`transcribe::changed`) |
 | `typing.paste_key`, `typing.terminals`, `typing.only_start_window` | typing worker, handed over by the core in `Sink::begin` | from the next yap, never mid-yap, and the first yap after a reload already uses them |
 | `sounds.clicks` | `sounds` thread | at once |
 | `trigger.bluetooth_tap` | earbud reader | off: once no yap is listening or finishing, earbuds are closed (which releases the grab), so the tap that ends a yap still reaches the app; on: picked up at the next scan (within 1 s) |
@@ -346,13 +373,13 @@ Off is not persisted: the app starts on.
 ### Control: `taptoyap toggle|status|on|off|reload|settings|tap down|up`
 
 Unix socket `$XDG_RUNTIME_DIR/taptoyap.sock`, one line each way (see `control.rs`). Request
-`toggle`; reply `ok state=listening elapsed_ms=0 engine=stub words=0 skipped=0` or `err <message>`. Clients are
+`toggle`; reply `ok state=listening elapsed_ms=0 engine=stub words=0 skipped=0` (and `names=on` while `typing.fix_names` is on) or `err <message>`. Clients are
 short-lived runs, compositor binds and scripts. `toggle` while off is ignored (`state=off`).
 `settings` makes the core publish `Event::Settings`, which the pop-up answers by showing the settings panel (one already open stays open); the tray's Settings item posts `settings toggle`, which also closes an open panel. `taptoyap open` is the launcher's verb (`share/applications/taptoyap.desktop`): it sends `settings` to a running instance, else starts the `taptoyap.service` user service when that unit exists, else `taptoyap run` detached, with the journal as its log where there is one (`journal` in `main.rs`; GNOME's and KDE's autostart gives it the same, Hyprland and niri give what they start none, so their login line runs `open` too), so `journalctl --user -b | grep taptoyap:` has the reasons whatever started it. On Linux it says, once it has started one, how a yap begins.
 `tap down` and `tap up` (binds on Super's press and release) hold the double-tap rule in the core
 (`src/tap.rs`): a tap is an up at most 300 ms after its down; one tap ends a listening
 yap, two within 400 ms (release to release) start one. What comes in the first 300 ms of a yap, from any trigger, still belongs to the gesture
-that began it and does not end it (`core::GESTURE`, from the time of the one tap to the time of the other, however late the core comes to them); `off` and a quit do. The log then has one line, `did not end the yap`, with the trigger and the ms, and the pop-up stays. An earbud's tap that ends a yap less than a second old is logged too, with the ms and whether there were words. Nor does an earbud's tap begin a yap within the same 0.3 s after the tap that ended one: macOS can tell one tap several times. And nothing asked while a yap that had ended by itself is still being read begins one: it was meant to end that yap (`Core::meant_to_end`, by the time of the asking; the log has a line). Behind a yap that a tap ended it is for the next. One thing ends even the youngest yap, the mute of an earbud whose own
+that began it and does not end it (`core::GESTURE`, from the time of the one tap to the time of the other, however late the core comes to them); `off` and a quit do. The log then has one line, `did not end the yap`, with the trigger and the ms, and the pop-up stays. An earbud's tap that ends a yap less than a second old is logged too, with the ms and whether there were words. Nor does anything begin a yap that was asked while the last word of the one before was still heard out, nor an earbud's tap within the same 0.3 s after a tap that ended one: macOS can tell one tap several times. And nothing asked while a yap that had ended by itself is still being read begins one: it was meant to end that yap (`Core::meant_to_end`, by the time of the asking; the log has a line). Behind a yap that a tap ended it is for the next. One thing ends even the youngest yap, the mute of an earbud whose own
 microphone records (`AudioTx::end`): macOS holds the app muted after it, and whether that can be taken back in the middle of a recording is not known, so the yap could go on deaf. The client stamps each event with its
 own process start time (ms since boot, `/proc/self/stat` field 22), which is when the compositor
 forked it, because a burst's processes reach the socket in any order: an up pairs with
@@ -424,6 +451,27 @@ no breath) it waits 10 s, or that setting if it is longer. A forgotten yap ends 
 minutes without words, and with any after an hour. The listening click, which sounds just after the
 first sound, is passed in as `deaf`: kept, never speech.
 
+A tap that comes while the speaker talks, or less than 0.1 s after that (`Phrases::in_word`), does not end the yap on the spot: the
+core hears on (`hear_out`) until nobody has talked for 0.1 s, 0.3 s of sound at
+most. Many a person taps while the last word still sounds, and sound comes late from a microphone. No other sound in the room is waited for, nor the knock of the tap's own key where nothing had sounded for half a second before it, and a yap of up
+to 3 s has no such wait: its own reading (below) turns by chance with a little more sound. What else is asked for meanwhile
+waits, as behind the final reading. An earbud's mute ends the yap at once, for no more sound comes. The log then says how
+many ms `behind its tap` the yap ended; its quiet is the 0.1 s that were waited for, and `done` counts from the tap.
+
+With an engine whose words for it are judged as well (Cohere, below), a yap of up to 3 s that a tap ends and in which the judge that runs along heard no words is judged once more, as a whole (`short_word`). That only adds:
+what the first judge heard is never refused here. Alone it lets more coughs through, so Whisper, Parakeet and a server do without. While it runs the
+judge is deaf to its beginning and takes the first sound for the room. Here the room is the level a tenth of the yap's
+frames stay under, at most -45 dBFS (a yap can be all word), and in the first 0.4 s a frame is our click if its energy lies in the click's two tones. A word is one
+run of at least 140 ms, 12 dB over the room at least once and 60 ms of it with a pitch, which carries a fifth of the run's
+energy or goes on for 120 ms. The pitch is looked for over 40 ms, in the low tones, and must peak inside the range of
+voices, not at its edge. The numbers were chosen on public recordings; a change needs new ones. The quiet, `off` and a
+broken microphone end a yap as before.
+
+Cohere writes words for any bare second of sound, a cough too, and tells nothing of its doubt; with silence around the sound
+it can write none. So a yap of up to 3 s that a tap ends is read once more with 0.5 s of silence before and after it
+(`Engine::needs_silence`), its ums never left out, and only if words come then as well is the first text typed, unchanged. Else, or if none came the first time, the yap ends as one
+without words and not as a failure. If the second reading fails the words are typed. The 0.5 s were chosen on public recordings; a change needs new ones.
+
 In the pop-up white words are the person's and yellow ones, a step heavier, the app's own. A calm message (nothing heard, a wait, where the words go) stands in
 the meter's place once the yap is over, in the minimal capsule in the timer's too, and the words' line is empty. While the person talks the meter
 stays, since it shows them that they are heard, and the one message of that time (a server gets the voice) stands in the words' line. A failure is red, in that line.
@@ -443,17 +491,29 @@ last read took over 0.3 s rests as long as that read took before the next guess 
 this; where a read takes as long as a phrase they fill the engine alone, and the line moves by them. What stands on the line stays (`steady.rs`): a guess's last word,
 often half heard, waits for a second guess that has it too or for a pause, a guess changes only the newest two words, and a correction further left
 waits for the finished phrase. Neither is typed. At the end the final reading takes the worker ahead of any
-preview: the engine reads each sound of the yap once for good, and that is the text that is typed. A yap in which the judge heard no speech
+preview: the engine reads each sound of the yap once for good, but for Cohere's early readings of the end (below), and that is the text that is typed. A yap in which the judge heard no speech
 is not read at all. What each does with it:
 
 - Whisper and Parakeet read the speech alone, in windows of at most 30 s cut between phrases: Whisper takes as long
   over any shorter sound, and writes words such as "Thank you." for quiet it is made to read. The first 60 words are Whisper's prompt.
 - Cohere reads the whole sound, its quiet too, for with the pauses cut out it gets more words wrong. It gets it in parts (`Engine::in_parts`), which the judge
   cuts (`Phrases::cut_part`): after 20 s with at least 2 s of talking in them (`Phrases::talked`; noise before a word is in its phrase and no talking), in the next pause of 0.5 s, and at 35 s at the latest, between two phrases, for a longer sound the library cuts itself. A part is read
-  for good as soon as it is over, ahead of the preview, so after the tap only the end is left to read, and any part that failed or came back without a word (if it does so again, or the end behind a part has no word, the pop-up says to check the words). If nothing but the quiet room follows the last part (`Phrases::sounded`), nothing is read after the tap. If the end holds less than 2 s of talking, or its
+  for good as soon as it is over, ahead of the preview, so after the tap only the end is left to read, and any part that failed or came back without a word (if it does so again, or the end behind a part has no word, the pop-up says to check the words). If nothing but the quiet room follows the last part, no sound however faint, nothing is read after the tap. If the end holds less than 2 s of talking, or its
   first phrase and the quiet around it do not fit into 35 s, it is read together with the part before (`Phrases::ended`). What is left at the end is read in pieces of at most 35 s of like
   length, cut in a pause (`with_pauses`; only of a pause of over 27 s can some be left out). After 35 s with less than 2 s of talking there are no more parts, and all from there on is read at the end. Every part and piece has speech in it, for a piece that is all quiet Cohere wrote words
-  nobody said. The text is still typed once, when the yap is over. It is told that it hears English.
+  nobody said. The text is still typed once, when the yap is over.
+  What is left is also read early, as if the yap were over: once in each quiet, when nothing has sounded for half a second (`Phrases::hushed`; with less of the room behind it
+  Cohere leaves out a last word more often). If nothing sounds after that, this is the text, and the tap waits for nothing, or for the end of that reading; else the end is read
+  after the tap as ever, and the next quiet is read anew. To sound is not to talk alone but whatever stands 6 dB out of the room (`Phrases::sounds`), for a last word can be soft. What is
+  fainter is the room: taken for a sound, too, it had 49 of 100 yaps read early by 1 s behind the last word, not 65, and saved no last word. Where the
+  words stand less than 14 dB over the room the judge does not hear such a word, so there nothing is read early, nor on a computer whose last guess took over 0.3 s, for the tap would
+  wait for it. What sounds within 0.4 s after the tap's key went down is that key (`Phrases::key_down`), unless somebody talks there; an earbud's tap tells no going down, so a thump with it is a sound, and the end is read after it. These numbers were chosen on public recordings.
+  It is told the language, `engine.language`: left to find it, it took short German words for English ones.
+  A short yap that a tap ends it reads a second time, amid silence (above), told the same language.
+  With `engine.leave_out_ums` it is asked for its own style "clean" (`TranscriptStyle`), in every read but the second one of a short yap, so the pop-up shows the words that are typed. That is an option of the
+  model and no list of ours. Of 19,288 English words said it left out every um, 85 of 109 words that stood twice in a row, 13 of 20 "you know", and 18 words that were meant, of which 8 are gone without it, too (it had
+  written "uh" for them); a phrase said twice stays. Of 17,237 German ones it left out every um, 35 of 59 words that stood twice in a row, 19 of 20 phrases said twice, and 11 words that were meant, of which 6 are gone
+  without it. Under one word in a thousand would have to be certain for a default, and is not, so it stays off until chosen.
 - The server is sent the speech alone, in one request.
 
 **One way to fall back.** A reading has failed if the engine gives an error or the text is nonsense (`nonsense.rs`: a loop, more words than can be said, broken characters).
@@ -463,22 +523,21 @@ A second reading that fails too, an error where there is no second, or a worker 
 repeat) and an error. A preview that fails or is nonsense shows nothing and the yap goes on. A worker that died is built again for the next yap.
 
 The pop-up's phrases have a judge of their own
-(`Phrases::shown`), stricter than the one whose phrases are typed: a voiced frame must also be 10 dB over the room, the mean level
-of the pauses, so that less of a song in the room stands there as words until the yap ends. The measure is the room and never the
-speaker's loudest word: people say one phrase 14 dB under another. It keeps no song out for certain. One that begins in the middle of a yap in a
-quiet room is taken for a voice, however far under the speaker, and stands there; loudness alone cannot tell it from a quiet phrase. Such words can be typed too, since the typed text is not judged by the room. Its phrase also goes on over pauses of up to 800 ms, or a quiet word between two of them would never be seen. Models are the GGUF files in `nix/models.nix`; the binary reads
+(`Phrases::shown`), to which a voice is one by the same rule as in the text, so that what is typed stands on the line first. A stricter one, which asked
+a voice to stand 10 dB over the room and so kept a song off the line, left it empty for people who spoke in a loud room. So the words of a song in
+the room can stand there, as they can be typed. Its phrase goes on over pauses of up to 800 ms, or a quiet word between two of them would never be seen. Models are the GGUF files in `nix/models.nix`; the binary reads
 `$TAPTOYAP_MODEL_DIR/parakeet.gguf`, `whisper.gguf` and `cohere.gguf` (or `engine.model`). A local model that breaks
 (after a graphics error Metal refuses every read until its backend is made anew) is loaded again within the same read,
 which then reads the same audio once more. `TAPTOYAP_TRACE=1`
 makes the worker log each reading's place, length, peak and text on stderr. Without it too the core logs one line of
 times per yap with no words in it (`a yap ended after`): the quiet before the end, how far in the first
-words came, how loud the speech was (the mean over what the judge took for the speaker, in dBFS), the yap's sound, the wait before the
-final reading, that reading with the model's encoder and decoder in it, and the time from the yap's end to its text at
+words came, how loud the speech was (the mean over what the judge took for the speaker, in dBFS) and how far over the room, how long after the last yap this one ended (after a rest a model can be slower), the yap's sound, the wait before the
+final reading, that reading with the model's encoder and decoder in it (0 ms if all was read before the tap), the second reading of a short yap (`read again`), and the time from the yap's end (its tap, where a word was heard out) to its text at
 the typist. On a Mac `task app-open` keeps that log in `target/taptoyap.log`, `task app-install` in `~/Library/Logs/taptoyap.log`. About 3 s of quiet in a yap
 with words (10 s without) that was ended by hand means that the tap never arrived.
 
 Everything reaches the core as a message on one channel, so states cannot interleave. Time is
-counted in audio received, not by the clock (the stall check is the one wall-clock reading). The core waits for the final reading. An engine that has not
+counted in audio received, not by the clock (by the clock go the stall check and, for a microphone that stopped, `hear_out`). The core waits for the final reading. An engine that has not
 answered in the time it is given (`Engine::patience`; a local model gets 30 s plus three times the length of the sound for each piece it reads, and never more than a full window's 120 s, `LONGEST_READ`, on which `control.rs` builds its waits:
 a bound for a hang, not a slow CPU) is taken for hung: the preview's words are typed, the error shown, the model rebuilt for
 the next yap and the stuck thread left behind. Then the core runs the
@@ -490,7 +549,7 @@ request (its model is `engine.model`, else `endpoint.model`; the tidy-up always 
 ### Typing and clicks
 
 The core hands the sink the yap's whole text once, after the yap is over (the engine's final
-reading, then the tidy-up). `typing/`: `TypingSink` passes it to one worker thread that owns a
+reading, the `said` words put right if `typing.fix_names` is on, then the tidy-up). `typing/`: `TypingSink` passes it to one worker thread that owns a
 `Typist` (a state machine driven by the time passed in) over a `Desk` (compositor, clipboard,
 virtual keyboard: `wl-copy`, `hyprctl`, `swaymsg` or `niri msg`, each with a 2 s deadline, from the package's PATH, and
 our own keyboard or the portal). A yap that heard nothing hands over nothing.

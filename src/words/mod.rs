@@ -1,14 +1,17 @@
 //! The words: the names and terms a yap must spell right, one JSON object per line in
 //! `words.jsonl` beside `config.toml` (schema: `words.schema.json`, kept in step with `Word` by a
 //! test). The file is read here and nowhere else, when the config loads (at start and on every
-//! reload), and rides on `Config::words`; an old `[words]` table is moved into it (`migrate`). A word reaches the models as vocabulary, never as a
-//! replacement: `term` goes into the speech model's prompt (`prompt`), `term` plus `said` into the
-//! tidy-up's instruction (`spelled`), and what the tidy-up's guard lets a model put right.
+//! reload), and rides on `Config::words`; an old `[words]` table is moved into it (`migrate`).
+//!
+//! A word does two things. It is vocabulary for the models: `term` goes into the speech model's prompt
+//! (`prompt`) or to Cohere (`leant`), `term` plus `said` into the tidy-up's instruction (`spelled`), and what its guard lets a
+//! model put right. And it is a replacement: whichever engine read the yap, a whole word that stands
+//! under `said` is written as its `term` (`Spelling`), while `typing.fix_names` is on. Only `said` replaces, and only what it spells.
 
 use crate::config::Config;
 use crate::transcribe;
 use std::path::{Path, PathBuf};
-pub use taptoyap_ears::words::{PROMPT_TERMS, Word, parse, prompt};
+pub use taptoyap_ears::words::{LEANT_TERMS, PROMPT_TERMS, Spelling, Word, parse, prompt};
 
 /// The file's name, in the directory of `config.toml`.
 pub const FILE: &str = "words.jsonl";
@@ -19,22 +22,13 @@ pub fn path_beside(config_path: &Path) -> PathBuf {
 }
 
 /// The words in `path` and a reason for each line skipped (`line N: <what is wrong>`; an
-/// unreadable file is one reason and no words). No file is no words.
-pub fn load(path: &Path) -> (Vec<Word>, Vec<String>) {
+/// unreadable file is one reason and no words). No file is no words. `fix`: see `parse`.
+pub fn load(path: &Path, fix: bool) -> (Vec<Word>, Vec<String>) {
     match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text),
+        Ok(text) => parse(&text, fix),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (vec![], vec![]),
         Err(e) => (vec![], vec![format!("the file cannot be read: {e}")]),
     }
-}
-
-/// The words in `path`; every line skipped is said on stderr, naming the file.
-pub fn read(path: &Path) -> Vec<Word> {
-    let (words, skipped) = load(path);
-    for e in skipped {
-        eprintln!("taptoyap: words file {}, {e}", path.display());
-    }
-    words
 }
 
 /// Move the terms of an old `[words]` table (`studio`, and the lines of `file` that can be read)
@@ -54,7 +48,7 @@ pub fn migrate(path: &Path, old: &toml::Value) -> crate::Result<usize> {
         let lines = text.lines().filter(|l| !l.trim_start().starts_with('#'));
         terms.extend(lines.map(str::to_string));
     }
-    let mut have: Vec<String> = read(path).into_iter().map(|w| w.term).collect();
+    let mut have: Vec<String> = load(path, false).0.into_iter().map(|w| w.term).collect();
     let mut add = String::new();
     for term in terms.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
         if !have.iter().any(|h| h == term) {
@@ -104,28 +98,33 @@ pub fn teach_text() -> &'static str {
 /// all it needs to check its own work in one command.
 pub fn report(words_file: &Path, cfg: &Config) -> String {
     let n = cfg.words.len();
+    let told = transcribe::told(cfg).len();
     let read = match transcribe::untold(cfg) {
         Some(engine) => format!("{engine}, the speech engine in use, is told none of them"),
         None => format!(
             "the speech model reads the first {} (file order), the other {} reach only the tidy-up",
-            n.min(PROMPT_TERMS),
-            n.saturating_sub(PROMPT_TERMS)
+            told,
+            n - told
         ),
     };
     let tidy = if cfg.tidy.on {
         "The tidy-up is on: it is told every term and every `said`."
     } else {
-        "The tidy-up is off: until it is turned on, words past the first 60 and every `said` do nothing."
+        "The tidy-up is off: until it is turned on, it reads no term and no `said`."
     };
+    let fix = if cfg.typing.fix_names {
+        "on, each is put right wherever it stands as a whole word"
+    } else {
+        "off (`typing.fix_names`), they replace nothing"
+    };
+    let said: usize = cfg.words.iter().map(|w| w.said.len()).sum();
     let skipped = match cfg.words_skipped.as_slice() {
         [] => String::new(),
-        [first, ..] => format!(
-            "\nSkipped lines: {} (first: {first})",
-            cfg.words_skipped.len()
-        ),
+        [first, ..] => format!("\nSkipped: {} (first: {first})", cfg.words_skipped.len()),
     };
     format!(
-        "Words file: {}\n{n} words: {read}.\n{tidy}{skipped}\n\n{}\n",
+        "Words file: {}\n{n} words: {read}.\n{tidy}\n\
+         {said} wrong spellings under `said`: \"Write names right\" is {fix}.{skipped}\n\n{}\n",
         words_file.display(),
         teach_text()
     )
@@ -172,18 +171,29 @@ mod tests {
         );
         assert!(
             out.contains(
-                "\nSkipped lines: 1 (first: line 7: unknown field \"trem\")\n\n## Tell your agent"
+                "\nSkipped: 1 (first: line 7: unknown field \"trem\")\n\n## Tell your agent"
             ),
             "{out}"
         );
         assert!(!out.contains("## Install on NixOS"), "{out}");
+        assert!(
+            out.contains("\n0 wrong spellings under `said`: \"Write names right\" is off"),
+            "{out}"
+        );
+        let mut fixing = config_with(3, false, &[]);
+        fixing.typing.fix_names = true;
+        let fixes = report(file, &fixing);
+        assert!(
+            fixes.contains("under `said`: \"Write names right\" is on"),
+            "{fixes}"
+        );
         let on = report(file, &config_with(3, true, &[]));
         assert!(
             on.contains("3 words: the speech model reads the first 3 (file order), the other 0"),
             "{on}"
         );
         assert!(
-            on.contains("The tidy-up is on:") && !on.contains("Skipped lines"),
+            on.contains("The tidy-up is on:") && !on.contains("Skipped:"),
             "{on}"
         );
         for (engine, name) in [
@@ -193,7 +203,12 @@ mod tests {
             let mut cfg = config_with(3, false, &[]);
             cfg.engine.name = engine;
             let told = format!("{name}, the speech engine in use, is told none");
-            assert!(report(file, &cfg).contains(&told));
+            let out = report(file, &cfg);
+            assert!(out.contains(&told) && !out.contains("past the first 60"));
+            cfg.typing.fix_names = true;
+            let all = "3 words: the speech model reads the first 3 (file order), the other 0";
+            let cohere = engine == EngineKind::Cohere;
+            assert_eq!(report(file, &cfg).contains(all), cohere);
         }
     }
 
@@ -219,6 +234,7 @@ mod tests {
             "proven",
             "## Teach it your words",
             "`said`",
+            "`fix_names = true`",
         ] {
             assert!(text.contains(must), "{must}: {text}");
         }
@@ -235,13 +251,17 @@ mod tests {
     fn a_file_that_cannot_be_read_is_one_reason_and_no_words() {
         let dir = std::env::temp_dir().join(format!("tty-unreadable-{}", std::process::id()));
         std::fs::create_dir_all(dir.join(FILE)).unwrap(); // a directory where the file should be
-        let (words, skipped) = load(&dir.join(FILE));
-        assert!(words.is_empty());
-        assert_eq!(skipped.len(), 1, "{skipped:?}");
-        assert!(
-            skipped[0].starts_with("the file cannot be read"),
-            "{skipped:?}"
-        );
+        let half = dir.join("half"); // ends in half a letter
+        std::fs::write(&half, b"{\"term\":\"Glen\"}\n{\"term\":\"Dvo\xC5").unwrap();
+        for path in [dir.join(FILE), half] {
+            let (words, skipped) = load(&path, false);
+            assert!(words.is_empty());
+            assert_eq!(skipped.len(), 1, "{skipped:?}");
+            assert!(
+                skipped[0].starts_with("the file cannot be read"),
+                "{skipped:?}"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -250,9 +270,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tty-words-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = path_beside(&dir.join("config.toml"));
-        assert!(read(&path).is_empty());
+        assert!(load(&path, false).0.is_empty());
         std::fs::write(&path, "{\"term\":\"Glen\"}\n").unwrap();
-        assert_eq!(read(&path), [Word::new("Glen")]);
+        assert_eq!(load(&path, false).0, [Word::new("Glen")]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

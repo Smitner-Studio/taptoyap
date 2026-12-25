@@ -153,6 +153,8 @@ const LABEL: f32 = 32. * UNIT;
 const ROW: f32 = 8. * UNIT;
 const PANEL_W: f32 = 2. * COLUMN + 8. * UNIT + 2. * MARGIN;
 const PANEL_H: f32 = 840.;
+/// What Cohere adds to it: rows for the language and the ums, and what stands under them.
+const COHERE_H: f32 = 40. * UNIT;
 /// The stage's backdrop, which the Style control sits beside: the rest of the row.
 const STAGE_W: f32 = 102. * UNIT;
 const STAGE_H: f32 = 36. * UNIT;
@@ -180,6 +182,22 @@ const TRIGGERS: &str = if cfg!(target_os = "macos") {
 } else {
     "Earbud: one tap starts a yap, the next stops it."
 };
+
+/// How a switch's row reads the config and writes it.
+type Flag = (fn(&Config) -> bool, fn(&mut Config, bool));
+
+/// The switch for `words::Spelling`.
+const NAMES: Flag = (|c| c.typing.fix_names, |c, on| c.typing.fix_names = on);
+
+/// The switch for `engine.leave_out_ums`.
+const UMS: Flag = (
+    |c| c.engine.leave_out_ums,
+    |c, on| c.engine.leave_out_ums = on,
+);
+
+/// What stands under it.
+const LEFT_OUT: &str =
+    "Most words said twice and many a \"you know\" go too, now and then a word you meant.";
 
 /// What the voice section says under the microphone.
 const MICROPHONE: &str = if cfg!(target_os = "macos") {
@@ -217,9 +235,10 @@ fn own_key() -> (bool, Option<String>) {
     (true, None)
 }
 
-/// As tall as its content, or as the screen leaves room for: then the sections scroll inside it.
-fn panel_height(screen: Option<f32>) -> f32 {
-    screen.map_or(UNTOLD_H, |h| PANEL_H.min(h - BAR_ROOM).max(MIN_H))
+/// Tall enough for every row, or as tall as the screen leaves room for: then the sections scroll inside it.
+fn panel_height(cohere: bool, screen: Option<f32>) -> f32 {
+    let rows = PANEL_H + if cohere { COHERE_H } else { 0. };
+    screen.map_or(UNTOLD_H, |h| rows.min(h - BAR_ROOM).max(MIN_H))
 }
 
 /// Open the settings panel. One already open is closed when `toggle` (the tray's Settings item)
@@ -263,7 +282,8 @@ pub fn open(
         let display = cx.primary_display()?;
         Some(display.bounds().size.height.as_f32())
     });
-    let panel = size(px(PANEL_W), px(panel_height(screen)));
+    let height = panel_height(transcribe::can_leave_out_ums(&cfg), screen);
+    let panel = size(px(PANEL_W), px(height));
     // A floating panel in the screen's bottom right corner, just above the bar whose tray the
     // Settings item came from.
     // An ordinary window (GNOME) is asked for with the kit's padding inside its size.
@@ -405,6 +425,7 @@ fn set(change: impl Fn(&mut Config) + 'static) -> Act {
 enum Pick {
     Microphone,
     Engine,
+    Language,
     Quiet,
     Style,
     ModelId,
@@ -889,6 +910,35 @@ impl SettingsView {
         )
     }
 
+    /// What you speak, only while the engine in use is told it.
+    fn language(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let cfg = &self.model.read(cx).cfg;
+        let now = cfg.engine.language;
+        let languages = transcribe::languages(cfg);
+        let (current, _) = languages.iter().find(|(_, l)| *l == now)?;
+        let choices = languages
+            .iter()
+            .map(|&(label, language)| Choice {
+                label: label.into(),
+                act: set(move |c| c.engine.language = language),
+            })
+            .collect();
+        Some(row(
+            "Spoken language",
+            self.select(Pick::Language, (*current).into(), choices, true, cx),
+        ))
+    }
+
+    /// Only while the engine in use can do it.
+    fn ums(&self, cx: &App) -> Option<[Div; 2]> {
+        transcribe::can_leave_out_ums(&self.model.read(cx).cfg).then(|| {
+            [
+                self.flag("ums", "Leave out ums", UMS.0, UMS.1, cx),
+                helper(LEFT_OUT, cx),
+            ]
+        })
+    }
+
     /// How long a quiet ends a yap: a few usual lengths, and the file's own when it is another.
     fn quiet(&self, cx: &mut Context<Self>) -> Div {
         let now = self.model.read(cx).cfg.audio.quiet_end.secs();
@@ -1289,9 +1339,16 @@ impl Render for SettingsView {
                     .child(self.microphone(cx))
                     .child(helper(MICROPHONE, cx))
                     .child(self.engine(cx))
+                    .children(self.language(cx))
                     .children(
                         transcribe::limits(&self.model.read(cx).cfg).map(|text| helper(&text, cx)),
                     )
+                    .children(self.ums(cx).into_iter().flatten())
+                    .child(self.flag("names", "Write names right", NAMES.0, NAMES.1, cx))
+                    .child(helper(
+                        "Each wrong spelling under \"said\" in your words list is typed as the name.",
+                        cx,
+                    ))
                     .child(self.quiet(cx)),
             );
         let right = column().child(self.tidy(cx));
@@ -1438,6 +1495,16 @@ mod tests {
         cfg.ui.popup = PopupStyle::Minimal;
         apply(&path, &cfg, &handle).unwrap();
         assert_eq!(config_event(&events).ui.popup, PopupStyle::Minimal);
+        for on in [true, false] {
+            (NAMES.1)(&mut cfg, on);
+            apply(&path, &cfg, &handle).unwrap();
+            assert_eq!((NAMES.0)(&config_event(&events)), on);
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(saved.contains("fix_names"), on, "{saved}");
+            (UMS.1)(&mut cfg, on);
+            apply(&path, &cfg, &handle).unwrap();
+            assert_eq!((UMS.0)(&config_event(&events)), on);
+        }
         // Tidy-up needs its endpoint, and with both the reload carries them.
         cfg.tidy.on = true;
         assert!(apply(&path, &cfg, &handle).is_err());
@@ -1491,12 +1558,20 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_grows_by_coheres_rows_but_only_on_a_screen_known_to_have_the_room() {
+        assert_eq!(panel_height(false, Some(1440.)), PANEL_H);
+        assert_eq!(panel_height(true, Some(1440.)), PANEL_H + COHERE_H);
+        assert_eq!(panel_height(true, Some(900.)), 900. - BAR_ROOM);
+        assert_eq!(panel_height(true, None), panel_height(false, None));
+    }
+
+    #[test]
     fn the_panel_fits_its_screen_and_a_small_one_when_nobody_tells_the_height() {
-        assert_eq!(panel_height(Some(1440.)), PANEL_H);
-        assert_eq!(panel_height(Some(800.)), 800. - BAR_ROOM);
-        assert_eq!(panel_height(Some(300.)), MIN_H);
+        assert_eq!(panel_height(false, Some(1440.)), PANEL_H);
+        assert_eq!(panel_height(false, Some(800.)), 800. - BAR_ROOM);
+        assert_eq!(panel_height(false, Some(300.)), MIN_H);
         // A laptop's 768 px less Plasma's bar.
-        assert!(panel_height(None) + 2. * PAD < 768. - 44.);
+        assert!(panel_height(false, None) + 2. * PAD < 768. - 44.);
     }
 
     #[test]

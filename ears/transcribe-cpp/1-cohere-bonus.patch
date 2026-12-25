@@ -1,0 +1,169 @@
+Part 1 of 3, against the untouched transcribe-cpp-sys 0.6.0. Apply at the crate's root with patch -p1.
+
+Cohere Transcribe 2 takes the listed words (run_params.vocabulary): while it reads, each piece that goes on with
+a listed word already begun gets +4 on its logit; a word's first piece gets nothing.
+
+Taken from https://github.com/glimpse-hq/transcribe.cpp (MIT, see the notice below), commits:
+  410363fca407fbc9f5615eb4587c3ad8f0140a4b (the parts for the word list only)
+  d288ba1ef1b91956209a8a1ba3c6fb6037fe1311
+Changed against them:
+  - Where the model's own choice is the end, it ends (the fork lets the bonus outbid the end).
+  - Nothing is read back from the graphics chip until a listed word has begun: before that the bonus is zero.
+  - The strength is 4, not 10.
+
+MIT License
+
+Copyright (c) 2026 The transcribe.cpp authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- a/src/arch/cohere_v2/capabilities.cpp
++++ b/src/arch/cohere_v2/capabilities.cpp
+@@ -21,6 +21,8 @@
+     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_CANCELLATION, true);
+     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_LONG_FORM, true);
+     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE, true);
++    // Phrase boosting during greedy decoding (model.cpp, decode_streams).
++    transcribe::set_feature(&model, TRANSCRIBE_FEATURE_VOCABULARY, true);
+ }
+ 
+ }  // namespace transcribe::cohere_v2
+--- a/src/arch/cohere_v2/model.cpp
++++ b/src/arch/cohere_v2/model.cpp
+@@ -26,6 +26,7 @@
+ #include "transcribe-log.h"
+ #include "transcribe-mel.h"
+ #include "transcribe-meta.h"
++#include "transcribe-phrase-boost.h"
+ #include "weights.h"
+ 
+ #include <algorithm>
+@@ -485,6 +486,10 @@
+ // Per-run configuration
+ // ---------------------------------------------------------------------------
+ 
++// Phrase boost per matched token after a term's first, in logits. Counted on
++// public recordings: 2 mends fewer names, 6 and more write names nobody said.
++constexpr float kBoostScore = 4.0f;
++
+ struct RunConfig {
+     std::vector<int32_t>      prompt;
+     std::string               language;  // a code, or "auto"
+@@ -492,6 +497,7 @@
+     DumpLevel                 dump    = DumpLevel::None;
+     int                       cap     = 0;  // total sequence cap (prompt included)
+     ggml_type                 kv_type = GGML_TYPE_F32;
++    transcribe::PhraseBoost   boost;        // run_params vocabulary; empty = plain greedy
+ 
+     bool want_words() const { return ts_kind == TRANSCRIBE_TIMESTAMPS_WORD; }
+ };
+@@ -584,6 +590,21 @@
+         return TRANSCRIBE_ERR_INVALID_ARG;
+     }
+     rc.kv_type = (s->kv_type == TRANSCRIBE_KV_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
++
++    std::vector<std::vector<int32_t>> phrases;
++    for (int32_t i = 0; params != nullptr && i < params->n_vocabulary; ++i) {
++        std::vector<int32_t> ids  = m->text.encode(params->vocabulary[i]);
++        // Most Han and kana characters have no merged "▁X" piece, so a term encodes as a bare "▁" plus
++        // characters; mid-sentence those characters follow no "▁", and a bare "▁" starts nearly every transcript.
++        size_t               lead = 0;
++        while (lead < ids.size() && m->text.token(ids[lead]) == "\xE2\x96\x81") {
++            ++lead;
++        }
++        if (lead < ids.size()) {
++            phrases.emplace_back(ids.begin() + static_cast<std::ptrdiff_t>(lead), ids.end());
++        }
++    }
++    rc.boost.build(phrases, kBoostScore);
+     return TRANSCRIBE_OK;
+ }
+ 
+@@ -822,6 +843,7 @@
+ 
+ struct DecodeRequest {
+     const std::vector<int32_t> * prompt    = nullptr;
++    const PhraseBoost *          boost     = nullptr;
+     int                          cap       = 0;
+     ggml_type                    kv_type   = GGML_TYPE_F32;
+     DumpLevel                    dump      = DumpLevel::None;  // single stream only
+@@ -902,6 +924,27 @@
+         return sgemm_split && n_tok < kSgemmMinRows && n_streams > 1;
+     };
+ 
++    // Phrase boosting: the boosted choice for row `r` of `logits`, which also
++    // moves stream `b`'s automaton. `own` is the model's own choice (the
++    // graph's argmax). Where that is the end, it ends: a bonus may change
++    // which word is written, never whether one is. Until a term has begun
++    // (the root) the bonus is nothing, so the logits are not read back.
++    const bool         boosting = req.boost != nullptr && !req.boost->empty();
++    std::vector<int>   boost_state(static_cast<size_t>(B), PhraseBoost::root);
++    std::vector<float> row(boosting ? static_cast<size_t>(hp.vocab_size) : 0);
++    auto               boosted_pick = [&](ggml_tensor * logits, int r, int b, int32_t own) {
++        int &   state = boost_state[static_cast<size_t>(b)];
++        int32_t t     = own;
++        if (own != eos && state != PhraseBoost::root) {
++            ggml_backend_tensor_get(logits, row.data(), static_cast<size_t>(r) * row.size() * sizeof(float),
++                                    row.size() * sizeof(float));
++            req.boost->apply(state, row.data(), hp.vocab_size, -1);
++            t = static_cast<int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
++        }
++        state = req.boost->next(state, t);
++        return t;
++    };
++
+     // ---- prefill (step 0) ----
+     std::vector<int32_t> next(B, 0);
+     {
+@@ -933,6 +976,9 @@
+         for (int b = 0; b < B; ++b) {
+             next[b]           = am[static_cast<size_t>(b) * P + (P - 1)];
+             streams[b].n_past = P;
++            if (boosting) {
++                next[b] = boosted_pick(dg.logits, b * P + (P - 1), b, next[b]);
++            }
+         }
+     }
+ 
+@@ -1048,6 +1094,9 @@
+         }
+         std::vector<int32_t> am(static_cast<size_t>(nb));
+         ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
++        for (int i = 0; boosting && i < nb; ++i) {
++            am[i] = boosted_pick(dg.logits, i, active[i], am[i]);
++        }
+         std::vector<int> still;
+         for (int i = 0; i < nb; ++i) {
+             const int b = active[i];
+@@ -1295,6 +1344,7 @@
+         std::vector<StreamOut> outs;
+         DecodeRequest          dr;
+         dr.prompt    = &rc.prompt;
++        dr.boost     = &rc.boost;
+         dr.cap       = rc.cap;
+         dr.kv_type   = rc.kv_type;
+         dr.dump      = dump;
+@@ -1471,6 +1521,7 @@
+         std::vector<StreamOut> outs;
+         DecodeRequest          dr;
+         dr.prompt          = &rc.prompt;
++        dr.boost           = &rc.boost;
+         dr.cap             = rc.cap;
+         dr.kv_type         = rc.kv_type;
+         const auto    st   = decode_streams(s, m, ep, dr, outs);

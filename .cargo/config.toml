@@ -1,0 +1,3 @@
+# transcribe.cpp with the patches of ears/transcribe-cpp in the place of the crate of Cargo.lock. `nix develop` puts it
+# there, and without Nix `ears/transcribe-cpp/fetch.sh`; if it is not there cargo stops, so no build lacks it unnoticed.
+paths = ["target/speech"]

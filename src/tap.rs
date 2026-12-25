@@ -30,14 +30,14 @@ pub struct Tap {
 }
 
 impl Tap {
-    /// Super went down at `ms`. True when the yap should toggle.
-    pub fn down(&mut self, ms: u64, listening: bool) -> bool {
+    /// Super went down at `ms`. The stamp of the tap with which the yap toggles, if it does.
+    pub fn down(&mut self, ms: u64, listening: bool) -> Option<u64> {
         self.downs.push(ms);
         self.settle(ms, listening)
     }
 
-    /// Super went up at `ms`. True when the yap should toggle.
-    pub fn up(&mut self, ms: u64, listening: bool) -> bool {
+    /// Super went up at `ms`. As for `down`.
+    pub fn up(&mut self, ms: u64, listening: bool) -> Option<u64> {
         self.ups.push(ms);
         self.settle(ms, listening)
     }
@@ -50,7 +50,7 @@ impl Tap {
 
     /// Pair ups with downs, oldest up first, and taps with each other. Stops at the first toggle,
     /// since `listening` is then stale; what is left pairs on the next event.
-    fn settle(&mut self, stamp: u64, listening: bool) -> bool {
+    fn settle(&mut self, stamp: u64, listening: bool) -> Option<u64> {
         self.newest = self.newest.max(stamp);
         let floor = self.newest.saturating_sub(KEEP.as_millis() as u64);
         for v in [&mut self.downs, &mut self.ups, &mut self.taps] {
@@ -61,11 +61,12 @@ impl Tap {
             // The down stays: an up that paired with an older press because its own had not
             // arrived must not leave that press's up with nothing.
             let up = self.ups.remove(i);
-            if self.tap(up, listening) {
-                return true;
+            let toggled = self.tap(up, listening);
+            if toggled.is_some() {
+                return toggled;
             }
         }
-        false
+        None
     }
 
     /// The newest down at or before `up`, if within `HOLD`.
@@ -75,21 +76,18 @@ impl Tap {
     }
 
     /// A tap at `ms`: while listening it ends the yap; otherwise a tap within `WINDOW` of another
-    /// (before or after it) starts one, and both are used up.
-    fn tap(&mut self, ms: u64, listening: bool) -> bool {
+    /// (before or after it) starts one, at the later of the two, and both are used up.
+    fn tap(&mut self, ms: u64, listening: bool) -> Option<u64> {
         if listening {
             self.taps.clear();
-            return true;
+            return Some(ms);
         }
         let window = WINDOW.as_millis() as u64;
         match self.taps.iter().position(|&t| t.abs_diff(ms) <= window) {
-            Some(i) => {
-                self.taps.remove(i);
-                true
-            }
+            Some(i) => Some(self.taps.remove(i).max(ms)),
             None => {
                 self.taps.push(ms);
-                false
+                None
             }
         }
     }
@@ -177,7 +175,7 @@ mod tests {
                     tap.cancel();
                     missed.cancel();
                 }
-                let counted = tap.up(up, false);
+                let counted = tap.up(up, false).is_some();
                 missed.up(up, counted, false)
             })
             .collect()
@@ -225,20 +223,16 @@ mod tests {
     }
     use E::{Down, Up};
 
-    /// Feed events in arrival order, never listening; the stamps at which the yap toggled.
+    /// Feed events in arrival order, never listening; the stamps of the taps that toggled the yap.
     fn run(events: &[E]) -> Vec<u64> {
         let mut t = Tap::default();
-        let mut out = vec![];
-        for &e in events {
-            let (ms, toggled) = match e {
-                Down(ms) => (ms, t.down(ms, false)),
-                Up(ms) => (ms, t.up(ms, false)),
-            };
-            if toggled {
-                out.push(ms);
-            }
-        }
-        out
+        events
+            .iter()
+            .filter_map(|&e| match e {
+                Down(ms) => t.down(ms, false),
+                Up(ms) => t.up(ms, false),
+            })
+            .collect()
     }
 
     #[test]
@@ -259,24 +253,24 @@ mod tests {
     #[test]
     fn one_tap_while_listening_ends() {
         let mut t = Tap::default();
-        assert!(!t.down(0, true));
-        assert!(t.up(80, true));
+        assert_eq!(t.down(0, true), None);
+        assert_eq!(t.up(80, true), Some(80));
         // and it left no first tap behind
-        assert!(!t.down(100, false));
-        assert!(!t.up(180, false));
+        assert_eq!(t.down(100, false), None);
+        assert_eq!(t.up(180, false), None);
     }
 
     #[test]
     fn a_long_hold_is_no_tap() {
         let mut t = Tap::default();
-        assert!(!t.down(0, true));
-        assert!(!t.up(301, true));
-        assert!(!t.down(400, false));
-        assert!(!t.up(701, false));
-        assert!(!t.down(800, false));
-        assert!(!t.up(850, false)); // the holds were no first tap: this is one
-        assert!(!t.down(1000, true));
-        assert!(t.up(1300, true)); // 300 ms still counts
+        assert_eq!(t.down(0, true), None);
+        assert_eq!(t.up(301, true), None);
+        assert_eq!(t.down(400, false), None);
+        assert_eq!(t.up(701, false), None);
+        assert_eq!(t.down(800, false), None);
+        assert_eq!(t.up(850, false), None); // the holds were no first tap: this is one
+        assert_eq!(t.down(1000, true), None);
+        assert_eq!(t.up(1300, true), Some(1300)); // 300 ms still counts
     }
 
     #[test]
@@ -292,7 +286,7 @@ mod tests {
             [d2, u2, d1, u1],
             [u2, d1, u1, d2], // up2 meets down1 first, in reach of it: up1 must still count
         ] {
-            assert_eq!(run(&order).len(), 1);
+            assert_eq!(run(&order), [250]);
         }
     }
 
@@ -323,8 +317,8 @@ mod tests {
         t.up(10, false); // an up that never gets its down
         t.down(6000, false);
         assert!(t.ups.is_empty());
-        assert!(!t.up(6050, false));
-        assert!(!t.down(9000, false)); // 3 s after the first tap: no pair
-        assert!(!t.up(9050, false));
+        assert_eq!(t.up(6050, false), None);
+        assert_eq!(t.down(9000, false), None); // 3 s after the first tap: no pair
+        assert_eq!(t.up(9050, false), None);
     }
 }

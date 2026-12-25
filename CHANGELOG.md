@@ -10,6 +10,46 @@ advisory-db`, then `task lint`).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
+**Your names come out as you write them, and your ums stay out.**
+
+### Added
+
+- **Cohere is told your words list while it reads**, the first 500, as long as "Write names right" is on: more of your names come out right, also in a spelling you never listed. It can also write a listed name for another one much like it: if you know a Karen and a Karin, list both, for a single word that already has a listed one's letters stays as it was written. Now and then the plural of a name gets an apostrophe. The longer the list, the longer Cohere reads: on a computer without a graphics card an eighth longer with 62 names, a third longer with 500. Its speech library is patched as in `ears/transcribe-cpp`; `nix develop` and the package put it in the place of the crate, and `Cargo.lock` stays as it is. If you build the app yourself without Nix, there is one command more, in the README.
+- **On a Mac a yap right behind another gets its space**: if you pressed no key and clicked nowhere since the last one was typed into the same app, the next begins with a space. Until now the two ran together, like "I think so.And then".
+- **Cohere can hear German**: pick the spoken language in the settings, English or German. It stays English until you do. Whisper works out the language by itself, as before, and shows no such setting.
+- **"Leave out ums", a new switch in the settings for Cohere, off until you turn it on**: Cohere then writes no "um" and no "uh", neither in the pop-up nor in the text, and leaves out most words you said twice by accident and many a "you know"; a phrase said twice ("I think, I think") stays in English and goes in German. Now and then it leaves out a word you meant, too: about one in a thousand in 120 English messages that we counted, fewer in 98 German ones. With the other speech engines the switch is not there.
+- **"Write names right", a new switch in the settings, off until you turn it on**: when the speech model keeps writing a name wrongly, put the wrong spelling under `said` in `words.jsonl`, and the app types the name in its place, whichever model you use, on this computer. It can miss. A spelling that you did not list stays as heard, unless Cohere finds the name by itself (above), and so does a listed one with another ending ("smit ners") or with a full stop or comma inside it. And it cannot tell a name from a word: what is listed is replaced every time, so list no word or phrase that you also use in its ordinary sense, and look through every `said` before you turn it on. `taptoyap words` says whether it is on, and `taptoyap reload` says how many spellings it leaves out because two lines have them, and which is the first. Version 0.3.4 and older do not start with a `fix_names` line in the config file, not even `false`: before you go back, turn the switch off in the settings, which takes the line out, or take it out yourself.
+- For who works on the code: `task check-hyprland` uses the app on a Hyprland desk, as `task check` does on Sway: the double tap
+  by the lines of the Home Manager module, the words into Ghostty, Firefox and an X11 program. It needs no graphics card.
+
+### Changed
+
+- **The app's icon is round and lit**, like the lemon that talks in the pop-up: on the Mac, in Linux launchers and in the
+  README. Where it is smallest, as in a list in the Finder, the flat one stays, because its mouth is easier to see there. In
+  a Linux launcher the icon now has a margin, as GNOME asks for.
+- **With Cohere your text is often there when you tap**: once nothing has sounded for half a second, the app reads what is left as if you were done. If nothing is heard after that, it is your text; if you go on, the end is read after the tap, as before. In a loud room, and on a computer where Cohere is slow, nothing changes.
+- **With Cohere your words come a little sooner after every tap**: it no longer works out when each was said, which the finished text never used. The words stay the same.
+- **With Cohere the settings panel is taller**, so that its rows for the language and the ums fit in it. On a small screen it scrolls, as before.
+- **The tidy-up may take more of the "like"s that mean nothing**: "in front of like the car" and "she had like this little dog" too. Before, one such "like" that your tidy-up server left out had the whole yap typed as you said it.
+- **The README opens on one page**: what the app is in one line, eight seconds of it, what stays on your computer, and one way in for each system. The manual is folded up below, with every command as it was.
+- **The README says how your own agent can keep your words list**: it asks you once, hears of a mistake from you alone, also writes down how a name is likely to be misheard, and tells you each time what it added and how to take it back.
+- The README points to Nark, our program for a Mac that marks what is wrong on the screen: click with the one, talk with the other.
+
+### Fixed
+
+- **In a loud room the pop-up shows all that is typed**: a voice that was not much louder than the noise was typed and never stood there, and some people saw an empty line.
+  The words of a song in the room can stand there now, as they can be typed.
+- **Your last word is cut less often when you tap while you still say it**: the app then listens until you have stopped talking, mostly a tenth of a second and never more than three tenths. Of 354 English yaps that ended a tenth of a second too early the last word was right in 320, before in 301. A second press of your key in that time is left out. A tap after a pause ends the yap at once, as before, unless somebody talks near you just then; so does any tap in a yap of up to three seconds.
+- **One odd entry in the words list no longer stops a speech model**: a `term` with a zero byte in it made Whisper refuse every yap. Such a term, or one of over 100 letters, is now told to no speech model. Its line stays, for what is under `said`, and `taptoyap reload` names it.
+- **The tidy-up leaves a name from your words list whole**: a name of several words, such as "Duran Duran", no longer comes back as half of it, or with one of its words made into another name of the list.
+- **With Cohere, a single short word such as "okay" is typed far more often**, also when you say it at once and tap right after it. Until now it was often lost. This is for a yap of up to three seconds that you end with a tap; Whisper and Parakeet work as before.
+- **With Cohere, a cough or a knock in such a short yap is far more seldom typed as a word.** The pop-up then says "I heard no words". To be sure, the app has Cohere read a yap that short a second time.
+- **Your first words are no longer lost behind a change made while you talked**: if the settings or the words list changed in the middle of a yap, the speech model was loaded again only at your next tap, and what you said in that time was gone. Now that is done as soon as the yap is over.
+- **The log quotes nothing from your words list**: it says how many of its lines were skipped, and `taptoyap reload` says which is the first and why.
+- **A third press of the key, right behind the two that begin a yap, does not end it on a computer that stalls just then either**: each press counts by its own time, not by when the app came to it.
+
 ## [0.3.4] - 2026-12-25
 
 **On Linux you get from the download to your first yap without knowing the app.**

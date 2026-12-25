@@ -2,7 +2,7 @@
 //! Parakeet (CPU).
 //!
 //! None of them streams, so a yap is read when it is over. Whisper and Parakeet are given its speech alone,
-//! in windows; Cohere is given the whole of it. The studio words go to Whisper as its prompt.
+//! in windows; Cohere is given the whole of it. The studio words go to Whisper as its prompt, and Cohere leans towards them.
 
 use crate::checksum::{self, Checksum};
 use crate::{Engine, Error, Result, SAMPLE_RATE, Said, Word, words};
@@ -10,8 +10,8 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 use transcribe_cpp::{
-    Backend, Model, ModelOptions, RunExtension, RunOptions, Session, SessionOptions, Transcript,
-    WhisperRunOptions,
+    Backend, Model, ModelOptions, RunExtension, RunOptions, Session, SessionOptions, TimestampKind,
+    Transcript, TranscriptStyle, WhisperRunOptions,
 };
 
 /// Whisper's own window: it takes as long over any shorter piece, so short phrases are read together.
@@ -56,8 +56,10 @@ pub struct Spec {
     pub checksum: Option<Checksum>,
     /// The words to expect, for an engine that is told them.
     pub words: Vec<words::Word>,
-    /// The language that is spoken, as a code such as "en"; `None` leaves it to the model.
+    /// The language that is spoken, until `Engine::hear_as` says another.
     pub language: Option<String>,
+    /// Without "um", and with few words said twice by accident: from Cohere, which alone can write so.
+    pub leave_out_ums: bool,
     /// How many threads read on the processor; 0 leaves it to the library.
     pub threads: i32,
 }
@@ -149,7 +151,8 @@ fn read_or_reload<M, T>(
 }
 
 /// Whisper is told to drop a segment it thinks is not speech (stricter than its 0.6 and -1.0
-/// defaults) and to expect the studio words, which neither of the others is told.
+/// defaults) and to expect the studio words. Cohere is given their terms to lean towards while it reads, which takes the
+/// library patched as in `ears/transcribe-cpp`: as it comes, it warns and reads without them.
 fn run_options(spec: &Spec) -> RunOptions {
     let family = (spec.kind == Kind::Whisper).then(|| {
         RunExtension::Whisper(WhisperRunOptions {
@@ -161,10 +164,23 @@ fn run_options(spec: &Spec) -> RunOptions {
             ..Default::default()
         })
     });
+    let vocabulary = match spec.kind {
+        Kind::Cohere => words::leant(&spec.words),
+        Kind::Whisper | Kind::Parakeet => Vec::new(),
+    };
     RunOptions {
         language: spec.language.clone(),
         family,
+        vocabulary,
         ..Default::default()
+    }
+}
+
+/// How the person wants the text written.
+fn style(spec: &Spec) -> TranscriptStyle {
+    match spec.kind {
+        Kind::Cohere if spec.leave_out_ums => TranscriptStyle::Clean,
+        _ => TranscriptStyle::Default,
     }
 }
 
@@ -250,12 +266,61 @@ impl Engine for LocalEngine {
         (self.spec.kind == Kind::Cohere).then(|| windows(sound, speech, WINDOW))
     }
 
+    /// The library asks between two steps of the decoder. The encoder, most of the time it takes, runs to its end.
+    fn hear_until(&mut self, phrase: &[f32], over: &crate::CancelToken) -> Result<Said> {
+        if let Some(session) = &mut self.session {
+            session.set_cancel_token(over);
+        }
+        let said = self.read(phrase).map(Said::plain);
+        if let Some(session) = &mut self.session {
+            session.clear_cancel_token();
+        }
+        said
+    }
+
     fn in_parts(&self) -> bool {
         self.spec.kind == Kind::Cohere
     }
 
+    /// Whisper is told to drop what it takes for no speech (`run_options`).
+    fn needs_silence(&self) -> bool {
+        self.spec.kind == Kind::Cohere
+    }
+
+    /// Asked to leave out ums Cohere left out a lone "No", "Right" and "All right" here that it had just written.
+    fn read_amid_silence(&mut self, sound: &[f32]) -> Result<String> {
+        let (said, stopped) = self.said(sound, TimestampKind::None, TranscriptStyle::Default)?;
+        stopped.map_or(Ok(said.text), Err)
+    }
+
+    fn hear_as(&mut self, language: Option<&str>) {
+        self.run.language = language.map(str::to_string);
+    }
+
+    fn expect(&mut self, words: &[words::Word], leave_out_ums: bool) {
+        self.spec.leave_out_ums = leave_out_ums;
+        if self.spec.words != words {
+            self.spec.words = words.to_vec();
+            let language = self.run.language.take();
+            self.run = run_options(&self.spec);
+            self.run.language = language;
+        }
+    }
+
     fn read(&mut self, piece: &[f32]) -> Result<String> {
-        self.hear(piece).map(|said| said.text)
+        let (text, stopped) = self.read_until_stopped(piece)?;
+        stopped.map_or(Ok(text), Err)
+    }
+
+    /// Cohere's word times are work of their own, which changes no word: without them the text is there sooner. Whisper
+    /// would be given another prompt then and write other words, and Parakeet has its times for nothing.
+    fn read_until_stopped(&mut self, piece: &[f32]) -> Result<(String, Option<Error>)> {
+        let times = match self.spec.kind {
+            Kind::Cohere => TimestampKind::None,
+            Kind::Whisper | Kind::Parakeet => TimestampKind::Auto,
+        };
+        let (said, stopped) = self.said(piece, times, style(&self.spec))?;
+        Ok((said.text, stopped))
     }
 
     fn spent(&self) -> (Duration, Duration) {
@@ -263,29 +328,8 @@ impl Engine for LocalEngine {
     }
 
     fn hear(&mut self, phrase: &[f32]) -> Result<Said> {
-        match self.hear_until_stopped(phrase)? {
-            (said, None) => Ok(said),
-            (_, Some(stopped)) => Err(stopped),
-        }
-    }
-
-    fn hear_until_stopped(&mut self, phrase: &[f32]) -> Result<(Said, Option<Error>)> {
-        self.spent = Default::default();
-        let (t, stopped) = read_or_reload(
-            &mut self.session,
-            || load(&self.spec, self.backend),
-            |session| match session.run(phrase, &self.run) {
-                Ok(t) => Ok((t, None)),
-                Err(e) => match e.partial().cloned() {
-                    Some(t) => Ok((t, Some(Error::new(e.to_string())))),
-                    None => Err(e),
-                },
-            },
-        )?;
-        let ms = |ms: f32| Duration::from_secs_f32(ms.max(0.0) / 1000.0);
-        self.spent = (ms(t.timings.encode_ms), ms(t.timings.decode_ms));
-        let said = Said::with(t.text.trim().to_string(), words_of(&t));
-        Ok((said, stopped))
+        let (said, stopped) = self.said(phrase, TimestampKind::Auto, style(&self.spec))?;
+        stopped.map_or(Ok(said), Err)
     }
 
     /// The library's session holds the last sound and its words until it is used again. A new one is empty, and
@@ -297,6 +341,35 @@ impl Engine for LocalEngine {
             // Without a new one the next read loads the model again.
             self.session = session(&model, &self.spec).ok();
         }
+    }
+}
+
+impl LocalEngine {
+    /// The words in `sound`. If the model was stopped, those it wrote until then come beside the error.
+    fn said(
+        &mut self,
+        sound: &[f32],
+        times: TimestampKind,
+        style: TranscriptStyle,
+    ) -> Result<(Said, Option<Error>)> {
+        self.run.timestamps = times;
+        self.run.transcript_style = style;
+        self.spent = Default::default();
+        let (t, stopped) = read_or_reload(
+            &mut self.session,
+            || load(&self.spec, self.backend),
+            |session| match session.run(sound, &self.run) {
+                Ok(t) => Ok((t, None)),
+                Err(e) => match e.partial().cloned() {
+                    Some(t) => Ok((t, Some(Error::new(e.to_string())))),
+                    None => Err(e),
+                },
+            },
+        )?;
+        let ms = |ms: f32| Duration::from_secs_f32(ms.max(0.0) / 1000.0);
+        self.spent = (ms(t.timings.encode_ms), ms(t.timings.decode_ms));
+        let said = Said::with(t.text.trim().to_string(), words_of(&t));
+        Ok((said, stopped))
     }
 }
 
@@ -353,6 +426,7 @@ mod tests {
             checksum: None,
             words: Vec::new(),
             language: None,
+            leave_out_ums: false,
             threads: 0,
         }
     }
@@ -386,14 +460,22 @@ mod tests {
     }
 
     #[test]
-    fn only_whisper_is_told_the_words_and_each_the_language_it_is_given() {
+    fn whisper_and_cohere_are_told_the_words_each_its_way_and_each_the_language_it_is_given() {
         for kind in [Kind::Whisper, Kind::Cohere, Kind::Parakeet] {
-            let mut spec = spec(kind);
-            let run = run_options(&spec);
-            assert_eq!(run.family.is_some(), kind == Kind::Whisper, "{kind:?}");
-            assert_eq!(run.language, None, "{kind:?}");
-            spec.language = Some("en".into());
-            assert_eq!(run_options(&spec).language, spec.language, "{kind:?}");
+            for language in [None, Some("en"), Some("de")] {
+                let mut spec = spec(kind);
+                spec.language = language.map(str::to_string);
+                assert!(run_options(&spec).vocabulary.is_empty(), "{kind:?}");
+                spec.words = vec![words::Word::new("Glen"), words::Word::new("NixOS")];
+                let run = run_options(&spec);
+                let leant: &[&str] = match kind {
+                    Kind::Cohere => &["Glen", "NixOS"],
+                    _ => &[],
+                };
+                assert_eq!(run.vocabulary, leant, "{kind:?}");
+                assert_eq!(run.family.is_some(), kind == Kind::Whisper, "{kind:?}");
+                assert_eq!(run.language.as_deref(), language, "{kind:?}");
+            }
         }
     }
 
@@ -432,6 +514,54 @@ mod tests {
             run: RunOptions::default(),
             spent: Default::default(),
         }
+    }
+
+    /// There is no model to read with here; how it would have been asked stands in `run`.
+    #[test]
+    fn only_cohere_leaves_out_ums_if_asked_in_a_guess_too_but_never_amid_silence() {
+        for kind in [Kind::Whisper, Kind::Cohere, Kind::Parakeet] {
+            for asked in [false, true] {
+                let mut engine = unloaded(kind);
+                engine.spec.leave_out_ums = asked;
+                let want = asked && kind == Kind::Cohere;
+                let clean = |e: &LocalEngine| e.run.transcript_style == TranscriptStyle::Clean;
+                assert!(engine.hear(&[0.0; 160]).is_err());
+                assert_eq!(clean(&engine), want, "{kind:?}, a guess");
+                assert!(engine.read_amid_silence(&[0.0; 160]).is_err());
+                assert!(!clean(&engine), "{kind:?}, amid silence");
+                assert!(engine.read(&[0.0; 160]).is_err());
+                assert_eq!(clean(&engine), want, "{kind:?}, the last reading");
+            }
+        }
+    }
+
+    /// There is no model to read with here; what it would have been asked for stands in `run`.
+    #[test]
+    fn where_only_the_text_is_wanted_only_cohere_is_asked_for_no_word_times() {
+        for (kind, text_alone) in [
+            (Kind::Cohere, TimestampKind::None),
+            (Kind::Whisper, TimestampKind::Auto),
+            (Kind::Parakeet, TimestampKind::Auto),
+        ] {
+            let mut engine = unloaded(kind);
+            assert!(engine.read(&[0.0; 160]).is_err());
+            assert_eq!(engine.run.timestamps, text_alone, "{kind:?}");
+            assert!(engine.hear(&[0.0; 160]).is_err());
+            assert_eq!(engine.run.timestamps, TimestampKind::Auto, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_language_told_later_goes_with_the_next_read() {
+        let mut engine = unloaded(Kind::Cohere);
+        for language in [Some("de"), None, Some("en")] {
+            engine.hear_as(language);
+            assert_eq!(engine.run.language.as_deref(), language);
+        }
+        engine.hear_as(Some("de"));
+        engine.expect(&[words::Word::new("Glen")], true);
+        assert_eq!(engine.run.language.as_deref(), Some("de"));
+        assert_eq!(engine.run.vocabulary, ["Glen"]);
     }
 
     #[test]

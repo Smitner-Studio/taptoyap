@@ -4,6 +4,7 @@
 //! One line each way, then the connection closes. Request: `toggle`, `status`, `on`, `off`, `reload`, `settings`,
 //! `tap down <ms>` or `tap up <ms>`; `taptoyap tap down|up` adds the stamp itself.
 //! Reply: `ok state=<state> elapsed_ms=<n> engine=<name> words=<n> skipped=<n>`, then
+//! ` names=on` while the wrong spellings under `said` are replaced (`typing.fix_names`), then
 //! ` earbud=on` while the earbud tap is on (macOS), then ` first_skip=<line N: why>` when a line of the words file was skipped (it runs to the end of the
 //! line), or `err <message>`; a script splits on spaces and `=`. `toggle` while off is not an error: it is ignored and the reply says
 //! `state=off`. One in the first 0.3 s of a yap does not end it (`core::GESTURE`), and the reply says `state=listening`. Clients are short-lived `taptoyap <verb>` runs, compositor binds and scripts.
@@ -129,6 +130,8 @@ pub struct Status {
     pub words: usize,
     pub skipped: usize,
     pub first_skip: Option<String>,
+    /// Whether the wrong spellings under `said` are replaced (`typing.fix_names`).
+    pub names: bool,
     /// macOS: the earbud tap is switched on and the app is not Off. The player that has the earbud's
     /// tap can ask, and pass a tap on with `toggle`.
     pub earbud: bool,
@@ -153,6 +156,9 @@ impl std::fmt::Display for Reply {
                     s.words,
                     s.skipped
                 )?;
+                if s.names {
+                    f.write_str(" names=on")?;
+                }
                 if s.earbud {
                     f.write_str(" earbud=on")?;
                 }
@@ -522,6 +528,7 @@ mod tests {
             words: 3,
             skipped: 0,
             first_skip: None,
+            names: false,
             earbud: false,
         };
         assert_eq!(
@@ -534,11 +541,12 @@ mod tests {
             "ok state=listening elapsed_ms=1234 engine=stub words=3 skipped=0 earbud=on"
         );
         status.earbud = false;
+        status.names = true;
         status.skipped = 2;
         status.first_skip = Some("line 4: unknown field \"trem\"".into());
         assert_eq!(
             Reply::Ok(status).to_string(),
-            "ok state=listening elapsed_ms=1234 engine=stub words=3 skipped=2 \
+            "ok state=listening elapsed_ms=1234 engine=stub words=3 skipped=2 names=on \
              first_skip=line 4: unknown field \"trem\""
         );
         assert_eq!(Reply::Err("a\nb".into()).to_string(), "err a b");

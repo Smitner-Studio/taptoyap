@@ -17,6 +17,7 @@ Needs what the flake's `check` shell gives. Exit: 0 ok, 1 red.
 
 import glob
 import ipaddress
+import itertools
 import json
 import math
 import os
@@ -689,6 +690,10 @@ def walk():
     (one, some), (two, more) = calls_nobody("app"), calls_nobody("app-2")
     say(f"  {one} + {two} calls in its two starts, none to another machine directly; sockets: {sorted(some | more)}")
 
+    if ENGINE == "cohere":
+        say("9. the app is asked for the words of the recording, with lists of names and without")
+        listed(clip)
+
     if chip and max(by_tap, by_quiet - QUIET_END) > WAIT_AT_MOST:
         raise Red(f"slow: tap {by_tap:.2f} s, quiet {by_quiet:.2f} s; {WAIT_AT_MOST:g} s is the most")
     return (
@@ -697,6 +702,53 @@ def walk():
         + "on Wayland, in a terminal and on X11, "
         + ("chip=yes" if chip else "chip=no (the model runs on the CPU: words judged, speed not)")
     )
+
+
+def reads(clip, right, terms, chip=False):
+    """What the app writes of `clip` with this words list, while "Write names right" is on or not. With
+    `chip` on Mesa's software graphics chip: the speech library takes it only when it is named, and is
+    asked to go easy on it, as its makers do."""
+    configure("[typing]\nfix_names = true\n" if right else "")
+    lines = [json.dumps({"term": term}) + "\n" for term in terms]
+    CONFIG.with_name("words.jsonl").write_text("".join(lines))
+    env = dict(ENV)
+    if chip:
+        env |= {"GGML_VK_VISIBLE_DEVICES": "0", "GGML_VK_DISABLE_F16": "1", "GGML_VK_DISABLE_COOPMAT": "1"}
+    with open(clip, "rb") as sound:
+        done = subprocess.run([BIN, "read"], env=env, stdin=sound, capture_output=True, timeout=600)
+    said = done.stderr.decode(errors="replace")
+    if done.returncode or chip and "using cpu backend" in said:
+        raise Red(f"taptoyap read failed: {said.strip()[-600:]}")
+    return done.stdout.decode()
+
+
+def listed(clip):
+    """Cohere is told the listed words while "Write names right" is on, and never else: a word it hears
+    comes as the listed one near it, here a misspelt one, of three such at least one. A word that has a
+    listed one's letters already stays as it was, whatever the capitals. The odd list is there to break its
+    library: letters it has no pieces for, marks alone, a very long word, a sign of its own, and more words
+    than it is told. On a graphics chip, as in every Mac, the library keeps one graph for all the steps of
+    a reading; the same words must come out of it."""
+    plain = reads(clip, False, [])
+    capitals, near = ["AMERICANS", "COUNTRY", "FELLOW"], ["AMERIKANS", "CONTRY", "FELLOE"]
+    odd = ["\N{LEMON}", "\u6ab8\u6aac", "Dvor\u030ca\u0301k", "\u200d", "...", "Q" * 3000, "<|endoftext|>"]
+    odd += [f"Quorv{a}n{b}z" for a in "aeiouy" for b in range(120)]
+    for what, right, terms, same, chip in (
+        ("near words, the switch off", False, near, True, False),
+        ("an empty list, the switch on", True, [], True, False),
+        ("the words themselves in capitals, the switch on", True, capitals, True, False),
+        ("near words, the switch on", True, near, False, False),
+        (f"{len(odd)} odd words, the switch on", True, odd, True, False),
+        ("an empty list, the switch on, a software chip", True, [], True, True),
+        ("near words, the switch on, a software chip", True, near, False, True),
+    ):
+        begun = time.monotonic()
+        got = reads(clip, right, terms, chip)
+        say(f"  {what}, {time.monotonic() - begun:.1f} s: {got.strip()!r}")
+        both = itertools.zip_longest(plain.split(), got.split(), fillvalue="")
+        new = {b.strip(".,") for a, b in both if a != b}
+        if (got == plain) != same or not new <= set(terms):
+            raise Red(f"{what}: {got!r}, and without a list {plain!r}")
 
 
 def of_the_app():
@@ -791,4 +843,5 @@ def main():
     return code
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

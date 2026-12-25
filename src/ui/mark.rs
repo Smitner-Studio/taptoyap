@@ -1,6 +1,6 @@
 //! The one-colour mark of the tray and the menu bar: the app icon's lemon, whose mouth is shut
 //! while idle and open while yapping, struck through while Off. Drawn here from circles, so there
-//! is no image file and no image crate; the numbers are the icon's own (`share/macos/icon.svg`).
+//! is no image file and no image crate; its numbers are those of `share/macos/icon-small.svg`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {

@@ -11,7 +11,7 @@
 //! AppKit wants it on the main thread; a thread of its own follows the event stream and asks for it
 //! to be added or removed.
 
-use super::{bundled, clash, earbud, how_to_trust, menu_bar, microphone, notice, trusted};
+use super::{bundled, clash, earbud, how_to_trust, menu_bar, microphone, notice, presses, trusted};
 use crate::config::{Config, TriggerConfig};
 use crate::control::Command;
 use crate::core::Handle;
@@ -20,7 +20,6 @@ use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags};
-use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -145,17 +144,6 @@ fn monitor(handle: Option<Handle>) {
     });
 }
 
-/// How many keys and clicks went down in this login session so far, as macOS counts them: a number
-/// that never says which, where or when. Modifier keys and repeats are not in it.
-fn presses() -> u32 {
-    [CGEventType::KeyDown, CGEventType::LeftMouseDown]
-        .map(|kind| {
-            CGEventSource::counter_for_event_type(CGEventSourceStateID::CombinedSessionState, kind)
-        })
-        .into_iter()
-        .fold(0, u32::wrapping_add)
-}
-
 /// Tell the core, which holds the double-tap rule, what this change of the modifiers means.
 fn changed(event: &NSEvent, presses: u32, key: &Cell<CommandKey>, handle: &Handle) {
     let flags = event.modifierFlags();
@@ -207,8 +195,7 @@ mod tests {
     const NONE: NSEventModifierFlags = NSEventModifierFlags::empty();
 
     /// Run modifier changes, each at its ms, through real events and a real core, with no other
-    /// key pressed; whether a yap was running after each. While one runs the time between them passes, since
-    /// a yap's first moment is the clock's.
+    /// key pressed; whether a yap was running after each.
     fn yapping(changes: &[(u64, NSEventModifierFlags)]) -> Vec<bool> {
         let still: Vec<_> = changes.iter().map(|&(ms, flags)| (ms, flags, 7)).collect();
         counted(&still)
@@ -231,13 +218,9 @@ mod tests {
         };
         let (handle, _core) = spawn(parts, Bus::new()).unwrap();
         let key = Cell::default();
-        let (mut last, mut running) = (0, false);
         changes
             .iter()
             .map(|&(ms, flags, presses)| {
-                if running {
-                    std::thread::sleep(Duration::from_millis(ms - last));
-                }
                 let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
                     NSEventType::FlagsChanged,
                     NSPoint::ZERO,
@@ -252,9 +235,7 @@ mod tests {
                 )
                 .unwrap();
                 changed(&event, presses, &key, &handle);
-                last = ms;
-                running = handle.status().to_string().contains("state=listening");
-                running
+                handle.status().to_string().contains("state=listening")
             })
             .collect()
     }

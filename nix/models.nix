@@ -50,6 +50,8 @@ let
   ];
 in
 {
+  # The phone's model, by itself.
+  inherit cohere;
   # What `nix develop` and the Mac app point at: all but Parakeet.
   devDir = pkgs.linkFarm "taptoyap-models-dev" onMac;
   dir = pkgs.linkFarm "taptoyap-models" (

@@ -94,6 +94,15 @@ fn unseen(c: char) -> bool {
         | '\u{E0000}'..='\u{E0FFF}')
 }
 
+/// Whether `text` stands right behind other words without a space: it begins with a mark that closes, or in a
+/// script that has no spaces (Chinese, Japanese).
+fn goes_on(text: &str) -> bool {
+    text.starts_with(|c: char| {
+        matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | ')'
+            | '\u{3000}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}' | '\u{FF00}'..='\u{FFEF}')
+    })
+}
+
 /// A window the compositor reports. `id` never names another window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
@@ -127,6 +136,11 @@ pub trait Desk: Send {
     }
     /// Send Ctrl+V, or Ctrl+Shift+V, to `window` (the id `focused` reported) when known.
     fn paste(&mut self, shift: bool, window: Option<&str>) -> Result<()>;
+    /// Whether the cursor in `window` still stands right behind the last paste: no key and no click since.
+    /// `false` where a desktop does not tell.
+    fn right_behind(&mut self, _window: Option<&str>) -> bool {
+        false
+    }
 }
 
 /// On macOS the paste is a key press that carries its own modifiers (`macos/desk.rs`), whatever is held,
@@ -336,16 +350,19 @@ impl<D: Desk> Typist<D> {
     }
 
     fn land(&mut self, text: String, cur: Option<&Window>, now: Instant) {
+        let window = cur.map(|w| w.id.as_str());
         let shift = match self.key {
             PasteKey::Auto => cur.is_some_and(|w| is_terminal(&w.class, &self.terminals)),
             PasteKey::CtrlV => false,
             PasteKey::CtrlShiftV => true,
         };
         let (mut offered, mut before) = (false, None);
-        let sent = self.desk.offer(&text).and_then(|()| {
+        let spaced = self.desk.right_behind(window) && !goes_on(&text);
+        let typed = if spaced { &format!(" {text}") } else { &text };
+        let sent = self.desk.offer(typed).and_then(|()| {
             offered = true;
             before = self.desk.reads();
-            self.desk.paste(shift, cur.map(|w| w.id.as_str()))
+            self.desk.paste(shift, window)
         });
         match sent {
             Ok(()) => {
@@ -536,6 +553,8 @@ mod tests {
         no_clipboard: bool,
         /// The desk panics when asked for the focused window.
         panic_on_focus: bool,
+        /// Nothing was pressed or clicked since the last paste into this window.
+        untouched: Option<String>,
         /// How long a paste takes.
         slow: Duration,
     }
@@ -568,7 +587,7 @@ mod tests {
             w.clipboard = Some(text.to_string());
             Ok(())
         }
-        fn paste(&mut self, shift: bool, _window: Option<&str>) -> Result<()> {
+        fn paste(&mut self, shift: bool, window: Option<&str>) -> Result<()> {
             let slow = self.0.lock().unwrap().slow;
             std::thread::sleep(slow);
             let mut w = self.0.lock().unwrap();
@@ -584,6 +603,7 @@ mod tests {
             };
             w.typed.push(text);
             w.keys.push(shift);
+            w.untouched = window.map(String::from);
             if w.reads_on_paste {
                 w.reads = w.reads.map(|n| n + 1);
             }
@@ -591,6 +611,10 @@ mod tests {
         }
         fn reads(&mut self) -> Option<u32> {
             self.0.lock().unwrap().reads
+        }
+        fn right_behind(&mut self, window: Option<&str>) -> bool {
+            let w = self.0.lock().unwrap();
+            window.is_some() && w.untouched.as_deref() == window
         }
     }
 
@@ -708,6 +732,35 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(60)),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn a_yap_right_behind_another_begins_with_a_space_unless_something_was_pressed_between() {
+        let (fake, t0) = (Fake::default(), Instant::now());
+        let mut t = typist(&fake, TypingConfig::default(), t0);
+        let mut yap = |app: &str, text: &str| {
+            fake.0.lock().unwrap().focus = win(app, app);
+            t.begin();
+            t.end(text.into(), t0);
+            t.tick(ms(t0, 0));
+            t.tick(ms(t0, 2_100));
+            fake.0.lock().unwrap().typed.pop().unwrap()
+        };
+        assert_eq!(yap("notes", "So, um."), "So, um.");
+        assert_eq!(yap("notes", "I don't know."), " I don't know.");
+        assert_eq!(yap("chat", "Hello."), "Hello.", "another app");
+        assert_eq!(yap("chat", "And more."), " And more.");
+        assert_eq!(yap("chat", ", or less."), ", or less.");
+        assert_eq!(yap("chat", "日本語"), "日本語");
+        // The message is sent with a key or a click.
+        fake.0.lock().unwrap().untouched = None;
+        assert_eq!(yap("chat", "Next."), "Next.");
+        // Words that do not land wait on the clipboard as they were said.
+        fake.0.lock().unwrap().fail_paste = true;
+        t.begin();
+        t.end("Not typed.".into(), t0);
+        t.tick(ms(t0, 0));
+        assert_eq!(fake.0.lock().unwrap().clipboard, Some(held("Not typed.")));
     }
 
     #[test]

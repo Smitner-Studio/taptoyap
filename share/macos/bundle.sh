@@ -42,6 +42,12 @@ if grep -qF "$HOME" target/release/taptoyap; then
   exit 1
 fi
 
+# The trial's library and no other (.cargo/config.toml): a word its second look leaves in the program.
+if ! grep -q respell target/release/taptoyap; then
+  echo "app: the program lacks the patched speech library" >&2
+  exit 1
+fi
+
 # Everything is made beside the app that is there, which is replaced only by one with a good
 # signature; whatever stops this between the two moves at the end, the old one goes back. The folder is on the
 # same disk as the app, so that both moves are renames and no half app is ever there.
@@ -77,10 +83,11 @@ mkdir -p "$icons/taptoyap.iconset"
 for size in 16 32 128 256 512; do
   for scale in 1 2; do
     suffix=$([ "$scale" = 2 ] && echo "@2x" || true)
-    # Up to 32 pixels a simpler drawing stays clear.
-    drawing=$([ $((size * scale)) -le 32 ] && echo icon-small || echo icon)
+    # Up to 32 pixels a flat drawing stays clear; above that it is the Linux launchers' picture.
+    icon=macos/icon-small.svg
+    [ $((size * scale)) -le 32 ] || icon=icons/hicolor/512x512/apps/taptoyap.png
     /usr/bin/sips -s format png -z $((size * scale)) $((size * scale)) \
-      "share/macos/$drawing.svg" \
+      "share/$icon" \
       --out "$icons/taptoyap.iconset/icon_${size}x${size}${suffix}.png" > /dev/null
   done
 done

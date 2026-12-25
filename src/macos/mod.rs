@@ -3,6 +3,7 @@
 
 use objc2_app_kit::{NSView, NSWorkspace};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
+use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
 use objc2_foundation::NSBundle;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
@@ -84,6 +85,22 @@ fn trusted(ask: bool) -> bool {
     let options = CFDictionary::from_slices(&[key], &[CFBoolean::new(ask)]);
     // SAFETY: the dictionary holds the one option the function documents, a CFBoolean.
     unsafe { AXIsProcessTrustedWithOptions(options.as_opaque()) != 0 }
+}
+
+/// How many keys and mouse buttons went down in this login session so far, as macOS counts them: a number
+/// that never says which, where or when. Modifier keys and repeats are not in it.
+fn presses() -> u32 {
+    [
+        CGEventType::KeyDown,
+        CGEventType::LeftMouseDown,
+        CGEventType::RightMouseDown,
+        CGEventType::OtherMouseDown,
+    ]
+    .map(|kind| {
+        CGEventSource::counter_for_event_type(CGEventSourceStateID::CombinedSessionState, kind)
+    })
+    .into_iter()
+    .fold(0, u32::wrapping_add)
 }
 
 /// What the pop-up says when the words were not typed. Both fit the smaller style's line.

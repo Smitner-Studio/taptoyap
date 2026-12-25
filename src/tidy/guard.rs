@@ -5,7 +5,7 @@
 //!   "halt" and "sozusagen" where the words around them do not make them mean something
 //! - one copy of up to three words said twice in a row is gone
 //! - punctuation and capitals differ, and spaces inside a word ("git hub")
-//! - a name from the words list is put right
+//! - a name from the words list is put right; one that stands there whole is not touched in part
 //!
 //! So a lost "not", a swapped word, an applied self-correction, a reply and a model's "Sorry, I
 //! can't" need no rule of their own. Numbers are not read: "twelve" for "12" is refused too. The
@@ -183,7 +183,10 @@ fn filler(ts: &[Token], i: usize, german: i32) -> usize {
                         doesnt didnt never people really also still simply not nothing something \
                         anything more bit kind things sound sounds sounded look looks looked feel \
                         feels felt smells tastes seems";
-            let linked = starts || among(prev, "and so but because or about");
+            // No comparison stands behind these: "in front of like the car". But "I kind of like it".
+            let link = "and so but because or about then of into from for with had has theres";
+            let kind = prev == "of" && i > 1 && among(&ts[i - 2].key, "kind sort");
+            let linked = starts || among(prev, link) && !kind;
             let name = ts.get(i + 1).is_none_or(upper) && !among(next, "i im ive id ill");
             let meant = among(prev, verb) || name || t.stop == Stop::End || thing(1) && !linked;
             usize::from(!meant)
@@ -219,6 +222,20 @@ fn only_tidied(said: &[Token], out: &[Token], names: &[Word]) -> bool {
             (joined(&tokens(&w.term)), said.collect())
         })
         .collect();
+    // Where a listed name stands whole, no step takes a part of it.
+    let mut whole = Vec::new();
+    for s in 0..said.len() {
+        for e in s + 1..=said.len().min(s + 8) {
+            let heard = joined(&said[s..e]);
+            if names.iter().any(|(term, _)| *term == heard) {
+                whole.push((s, e));
+            }
+        }
+    }
+    let cuts = |i: usize, n: usize| {
+        let mut over = whole.iter().filter(|(s, e)| *s < i + n && i < *e);
+        over.any(|(s, e)| *s < i || i + n < *e)
+    };
     let count = |list: &str| said.iter().filter(|t| among(&t.key, list)).count() as i32;
     let german = count(GERMAN) - count(ENGLISH);
     let fillers: Vec<usize> = (0..said.len()).map(|i| filler(said, i, german)).collect();
@@ -232,11 +249,13 @@ fn only_tidied(said: &[Token], out: &[Token], names: &[Word]) -> bool {
         if i == said.len() || std::mem::replace(&mut seen[i * width + j], true) {
             continue;
         }
-        if fillers[i] > 0 {
+        if fillers[i] > 0 && !cuts(i, fillers[i]) {
             open.push((i + fillers[i], j));
         }
         for n in (1..=3).filter(|n| doubled(said, &fillers, i, *n)) {
-            open.push((i + n, j));
+            if !cuts(i, n) {
+                open.push((i + n, j));
+            }
         }
         let Some(b) = out.get(j) else { continue };
         let a = &said[i];
@@ -249,7 +268,8 @@ fn only_tidied(said: &[Token], out: &[Token], names: &[Word]) -> bool {
             continue;
         }
         for (n, m) in (1..=4).flat_map(|n| (1..=3).map(move |m| (n, m))) {
-            if let (Some(a), Some(b)) = (said.get(i..i + n), out.get(j..j + m))
+            if !cuts(i, n)
+                && let (Some(a), Some(b)) = (said.get(i..i + n), out.get(j..j + m))
                 && respelled(a, b, &names)
             {
                 open.push((i + n, j + m));
@@ -300,9 +320,9 @@ fn respelled(a: &[Token], b: &[Token], names: &[(String, Vec<String>)]) -> bool 
     let listed = names.iter().any(|(term, _)| *term == heard);
     let inner = [&a[1..], &a[..a.len() - 1]];
     let part = |term: &str| inner.iter().any(|a| close(&joined(a), term));
-    let fits = |term: &str| !listed && close(&heard, term) && !part(term);
+    let fits = |term: &str| close(&heard, term) && !part(term);
     let mut names = names.iter().filter(|(term, _)| *term == new);
-    heard == new || names.any(|(term, said)| said.contains(&heard) || fits(term))
+    heard == new || !listed && names.any(|(term, said)| said.contains(&heard) || fits(term))
 }
 
 fn digit(t: &Token) -> bool {
@@ -372,6 +392,19 @@ mod tests {
         assert!(check(raw, out, &names()).is_ok());
     }
 
+    /// The app puts names right before the tidy-up reads the words (`typing.fix_names`).
+    #[test]
+    fn a_name_put_right_before_the_tidy_up_stays_and_so_does_the_word_beside_it() {
+        let said = "um give the the kwillon build to to brindle moor";
+        let raw = crate::words::Spelling::new(&names()).text(said);
+        assert_eq!(raw, "um give the the Quillon build to to Brindlemoor");
+        let taken = |out: &str| check(&raw, out, &names()).is_ok();
+        assert!(taken("Give the Quillon build to Brindlemoor."));
+        assert!(!taken("Give the build to Brindlemoor."));
+        assert!(!taken("Give the Quillon build Brindlemoor."));
+        assert!(!taken("Give the kwillon build to Brindlemoor."));
+    }
+
     fn names() -> Vec<Word> {
         let name = |term: &str, said: &[&str]| Word {
             term: term.into(),
@@ -386,6 +419,9 @@ mod tests {
             name("Quillon", &["kwillon"]),
             name("Brindlemoor", &["brindle moor"]),
             name("TapToYap", &[]),
+            name("Novah", &["nova"]),
+            name("Casa Nova", &[]),
+            name("Duran Duran", &[]),
         ]
     }
 
@@ -436,6 +472,8 @@ mod tests {
         like, the verb | I like the light in here | I the light in here.
         like, wanted | I'd like two tickets please | I'd two tickets please.
         like, compared | he drives like a maniac | He drives a maniac.
+        like that | it was going to stop like that | It was going to stop that.
+        kind of like, the verb | I kind of like the red one | I kind of the red one.
         like, a name behind | it breaks on names like Zoë | It breaks on names Zoë.
         you know, asked | do you know the way to the station | Do the way to the station.
         you know, meant | if you know the answer please say so | If the answer please say so.
@@ -463,6 +501,8 @@ mod tests {
         word before a name | please turn off Brindlemoor now | Please turn Brindlemoor now.
         word before a misheard name | give it to krindlemoor today | Give it Brindlemoor today.
         word before a name of three | open my tap to yap window | Open TapToYap window.
+        part of a name | the Casa Nova build is ready now | The Casa Novah build is ready now.
+        half of a name | play some Duran Duran for us please | Play some Duran for us please.
         let you know | I'll let you know tomorrow | I'll let tomorrow.
         hope you know | I hope you know we love you | I hope we love you.
         like in a list | please comment, like, and subscribe | Please comment, and subscribe.
@@ -483,6 +523,8 @@ mod tests {
         like, bare | I think we should like move the demo | I think we should move the demo.
         like, opening | like what time does the pharmacy close | What time does the pharmacy close?
         like, after and | it says one thing and like the server does another | It says one thing and the server does another.
+        like, after of | it stopped in front of like the blue car | It stopped in front of the blue car.
+        like, after had | she had like this little dog with her | She had this little dog with her.
         you know, set off | It's a bit dark, you know. Print the others. | It's a bit dark. Print the others.
         you know, bare | move it to Friday you know because it is not ready | Move it to Friday because it is not ready.
         you know, at the end | let us meet at the studio after lunch you know | Let us meet at the studio after lunch.
@@ -502,6 +544,7 @@ mod tests {
         name put right | ask glenn about the hyperland config | Ask Glen about the Hyprland config.
         name heard otherwise | ask kwillon about the brindle moor build | Ask Quillon about the Brindlemoor build.
         name written together | the tap to yap build is not ready | The TapToYap build is not ready.
+        name inside another | the nova build is ready now | The Novah build is ready now.
         spacing | the pop up is on git hub | The popup is on GitHub.
         correction kept | um let us meet at five no wait at six | Let us meet at five, no wait, at six.
         double not kept | I don't not like it | I don't not like it.

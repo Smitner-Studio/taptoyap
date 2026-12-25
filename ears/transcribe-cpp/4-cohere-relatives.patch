@@ -1,0 +1,135 @@
+Part 3 of 3, against transcribe-cpp-sys 0.6.0 with 1-cohere-bonus.patch and 2-cohere-second-look.patch. Apply at the crate's
+root with patch -p1. Our own lines.
+
+A relative of a listed word stays what it is. The bonus of part 1 grows with every piece of a listed word that is written,
+whoever wrote it: "Taiwan" gets 16 towards "Taiwanese" and "Kyrgyz" 20 towards "Kyrgyzstan". So:
+  - where the model's own next piece ends the word (it begins a new one, or is a mark), nothing is added;
+  - a piece that is only the beginning of the model's own does not take its place if the model's word and the listed one
+    are relatives, one the beginning of the other ("Lankan", listed "Lanka").
+The second look of part 2 holds to the same thought already (respelling_similarity).
+
+And a term that holds one of the model's own signs is left out of the list.
+
+--- a/src/arch/cohere_v2/model.cpp
++++ b/src/arch/cohere_v2/model.cpp
+@@ -40,6 +40,7 @@
+ #include <memory>
+ #include <string>
+ #include <type_traits>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -94,6 +95,25 @@
+     return static_cast<size_t>(std::count_if(s.begin(), s.end(), [](char ch) { return (ch & 0xC0) != 0x80; }));
+ }
+ 
++bool begins(const std::string & s, const std::string & with) {
++    return s.compare(0, with.size(), with) == 0;
++}
++
++// Does this piece go on with the word before it? Not one that begins a word, nor a mark, nor the end.
++bool goes_on(const TextProcessor & text, int32_t id) {
++    const std::string & piece = text.token(id);
++    return !text.is_special(id) && !begins(piece, "\xE2\x96\x81") && !normalize_ctc_text(piece, true, "").empty();
++}
++
++// The model itself writes `own`, the bonus wants `listed`; `to_come` is what the listed words begun here still lack.
++// Is `listed` only the beginning of `own`, and the model's word a relative of the listed one all the same? Either the
++// listed word ends inside it ("Lankan", listed "Lanka") or both agree so far ("Venezuela", listed "Venezuelan").
++bool cuts_back(const std::string & own, const std::string & listed, const std::vector<std::string> & to_come) {
++    return begins(own, listed) && std::any_of(to_come.begin(), to_come.end(), [&](const std::string & rest) {
++               return begins(rest, listed) && (begins(own, rest) || begins(rest, own));
++           });
++}
++
+ constexpr const char * kTag = "cohere_v2";
+ 
+ // ggml-cpu's llamafile sgemm (F32 x F32, contiguous src1) needs >= 4 src1
+@@ -516,6 +536,8 @@
+     ggml_type                 kv_type = GGML_TYPE_F32;
+     transcribe::PhraseBoost   boost;        // run_params vocabulary; empty = plain greedy
+     std::vector<respell_term> respell;      // its single-word terms
++    // For each state of the boost, what the terms begun there still lack.
++    std::unordered_map<int, std::vector<std::string>> to_come;
+ 
+     bool want_words() const { return ts_kind == TRANSCRIBE_TIMESTAMPS_WORD; }
+ };
+@@ -618,7 +640,9 @@
+         while (lead < ids.size() && m->text.token(ids[lead]) == "\xE2\x96\x81") {
+             ++lead;
+         }
+-        if (lead < ids.size()) {
++        // One that holds a sign of the model's own ("<|endoftext|>") is left out: the bonus must never write such a sign.
++        const bool words = std::none_of(ids.begin(), ids.end(), [&](int32_t id) { return m->text.is_special(id); });
++        if (words && lead < ids.size()) {
+             phrases.emplace_back(ids.begin() + static_cast<std::ptrdiff_t>(lead), ids.end());
+             const std::string term = params->vocabulary[i];
+             const std::string key  = normalize_ctc_text(term, true, "");
+@@ -628,6 +652,18 @@
+         }
+     }
+     rc.boost.build(phrases, kBoostScore);
++    for (const auto & ids : phrases) {
++        std::string rest;
++        for (const int32_t id : ids) {
++            rest += m->text.token(id);
++        }
++        int state = PhraseBoost::root;
++        for (const int32_t id : ids) {
++            state = rc.boost.next(state, id);
++            rest.erase(0, m->text.token(id).size());
++            rc.to_come[state].push_back(rest);
++        }
++    }
+     return TRANSCRIBE_OK;
+ }
+ 
+@@ -868,6 +904,7 @@
+     const std::vector<int32_t> *      prompt    = nullptr;
+     const PhraseBoost *               boost     = nullptr;
+     const std::vector<respell_term> * respell   = nullptr;
++    const std::unordered_map<int, std::vector<std::string>> * to_come = nullptr;
+     int                               cap       = 0;
+     ggml_type                         kv_type   = GGML_TYPE_F32;
+     DumpLevel                         dump      = DumpLevel::None;  // single stream only
+@@ -1068,17 +1105,22 @@
+     // graph's argmax). Where that is the end, it ends: a bonus may change
+     // which word is written, never whether one is. Until a term has begun
+     // (the root) the bonus is nothing, so the logits are not read back.
++    // A word the model has finished stays finished ("Taiwan", with "Taiwanese"
++    // listed), and none is cut back to a listed relative (cuts_back).
+     const bool         boosting = req.boost != nullptr && !req.boost->empty();
+     std::vector<int>   boost_state(static_cast<size_t>(B), PhraseBoost::root);
+     std::vector<float> row(boosting ? static_cast<size_t>(hp.vocab_size) : 0);
+     auto               boosted_pick = [&](ggml_tensor * logits, int r, int b, int32_t own) {
+         int &   state = boost_state[static_cast<size_t>(b)];
+         int32_t t     = own;
+-        if (own != eos && state != PhraseBoost::root) {
++        if (own != eos && state != PhraseBoost::root && goes_on(m->text, own)) {
+             ggml_backend_tensor_get(logits, row.data(), static_cast<size_t>(r) * row.size() * sizeof(float),
+                                     row.size() * sizeof(float));
+             req.boost->apply(state, row.data(), hp.vocab_size, -1);
+             t = static_cast<int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
++            if (cuts_back(m->text.token(own), m->text.token(t), req.to_come->at(state))) {
++                t = own;
++            }
+         }
+         state = req.boost->next(state, t);
+         return t;
+@@ -1493,6 +1535,7 @@
+         dr.prompt    = &rc.prompt;
+         dr.boost     = &rc.boost;
+         dr.respell   = &rc.respell;
++        dr.to_come   = &rc.to_come;
+         dr.cap       = rc.cap;
+         dr.kv_type   = rc.kv_type;
+         dr.dump      = dump;
+@@ -1671,6 +1714,7 @@
+         dr.prompt          = &rc.prompt;
+         dr.boost           = &rc.boost;
+         dr.respell         = &rc.respell;
++        dr.to_come         = &rc.to_come;
+         dr.cap             = rc.cap;
+         dr.kv_type         = rc.kv_type;
+         const auto    st   = decode_streams(s, m, ep, dr, outs);

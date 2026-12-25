@@ -8,9 +8,29 @@ use crate::Word;
 /// The newest words, which a new guess may still change.
 const LOOSE: usize = 2;
 
+/// One phrase while it is said: the words of its last guess, and those shown for it.
+#[derive(Default)]
+pub struct Line {
+    last: Vec<Word>,
+    shown: Vec<Word>,
+}
+
+impl Line {
+    /// The words to show after the guess `new`; for `paused` see `steady`.
+    pub fn guess(&mut self, new: &[Word], paused: bool) -> &[Word] {
+        self.shown = steady(&self.shown, &self.last, new, paused);
+        self.last = new.to_vec();
+        &self.shown
+    }
+
+    pub fn shown(&self) -> &[Word] {
+        &self.shown
+    }
+}
+
 /// The words to show for the guess `new`, where those of `shown` stand for the same phrase and `last` is
 /// the guess before. `paused`: nothing is being said at the end of `new`, or no second guess comes soon.
-pub fn steady(shown: &[Word], last: &[Word], new: &[Word], paused: bool) -> Vec<Word> {
+fn steady(shown: &[Word], last: &[Word], new: &[Word], paused: bool) -> Vec<Word> {
     let same = |a: &Word, b: &Word| plain(a) == plain(b);
     let again = |w: &Word| last.iter().rev().take(LOOSE).any(|l| same(l, w));
     let new = match new.split_last() {

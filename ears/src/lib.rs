@@ -1,5 +1,6 @@
 //! The ears of Tap to Yap: speech to words, for any app that has sound. `phrase` judges where somebody
-//! speaks, an `Engine` reads the words there, `nonsense` and `steady` say what of them can be shown. The app brings
+//! speaks, an `Engine` reads the words there, `nonsense` and `steady` say what of them can be shown, and `words` holds
+//! the names a person listed and writes them right (`words::Spelling`). The app brings
 //! the microphone, the threads and the pop-up. Nothing here is global, starts a thread, writes a file or
 //! opens a socket, and no word that was said is in a log or an error.
 
@@ -17,6 +18,8 @@ pub use checksum::Checksum;
 pub use error::{Error, Result};
 pub use local::{Kind, LocalEngine, Spec, open};
 pub use said::{Look, Said, Word, is_unsure, looks, measure_refresh};
+/// Stops a guess (`Engine::hear_until`) from another thread.
+pub use transcribe_cpp::CancelToken;
 
 use std::ops::Range;
 use std::time::Duration;
@@ -57,23 +60,44 @@ pub trait Engine: Send {
     fn in_parts(&self) -> bool {
         false
     }
-    /// The words in one piece.
+    /// What is spoken in the sounds that come, as a code such as "en"; `None` leaves it to the model. Nothing is loaded anew.
+    fn hear_as(&mut self, _language: Option<&str>) {}
+    /// The words to expect in the sounds that come, and whether to leave out ums; the language stays. Nothing is
+    /// loaded anew.
+    fn expect(&mut self, _words: &[words::Word], _leave_out_ums: bool) {}
+    /// The text of one piece.
     fn read(&mut self, piece: &[f32]) -> Result<String>;
-    /// The words in one phrase, or in what there is of it, for the pop-up while the yap runs. An engine
-    /// that is asked only when the yap is over hears none.
+    /// Like `read`, but if the model was stopped, because it wrote in a loop or without an end, the text it wrote
+    /// until then comes beside the error.
+    fn read_until_stopped(&mut self, piece: &[f32]) -> Result<(String, Option<Error>)> {
+        self.read(piece).map(|text| (text, None))
+    }
+    /// The words in one phrase, or in what there is of it, and how each was said, for the pop-up while the yap runs.
+    /// An engine that is asked only when the yap is over hears none.
     fn hear(&mut self, _phrase: &[f32]) -> Result<Said> {
         Ok(Said::default())
     }
-    /// Like `hear`, but if the model was stopped, because it wrote in a loop or without an end, the words it wrote
-    /// until then come beside the error.
-    fn hear_until_stopped(&mut self, phrase: &[f32]) -> Result<(Said, Option<Error>)> {
-        self.hear(phrase).map(|said| (said, None))
-    }
     /// The yap is over and its words are told: nothing of it stays in the engine.
     fn forget(&mut self) {}
+    /// Like `read`, for a guess that nobody wants any more once `over` is cancelled: the model is then stopped, where it can be. How a
+    /// word was said it does not tell, for that takes longer.
+    fn hear_until(&mut self, phrase: &[f32], _over: &CancelToken) -> Result<Said> {
+        self.read(phrase).map(Said::plain)
+    }
     /// How long reading one piece of `sound` may take before the engine is taken for hung.
     fn patience(&self, sound: Duration) -> Duration {
         LONGEST_READ.min(GRACE + SLOWEST * sound)
+    }
+    /// True for an engine that writes words for any bare second of sound, a cough too, and none for a cough once
+    /// silence stands around it: its words for a short yap that a hand ended are worth typing only if it still writes
+    /// some then.
+    fn needs_silence(&self) -> bool {
+        false
+    }
+    /// The text of that second reading, whose `sound` has the silence around it. It is there to tell whether anybody
+    /// spoke, so nothing that was said is left out of it, whatever the person has left out of the text.
+    fn read_amid_silence(&mut self, sound: &[f32]) -> Result<String> {
+        self.read(sound)
     }
     /// The encoder's and the decoder's time in the last read, where the model tells.
     fn spent(&self) -> (Duration, Duration) {
